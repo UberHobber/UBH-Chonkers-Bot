@@ -726,6 +726,34 @@ def _is_not_yet(exc:Exception) -> bool:
     msg = str(exc).lower()
     return any(sig in msg for sig in _NOT_YET_SIGNATURES)
 
+_track_stats_warned = False
+
+def _record_track_stats(cursor,track_id:int,video_id:str,language:str,cues:list[dict[str,Any]]) -> None:
+    """
+    Writes a new track's subtitle_track_stats row from the cues already in memory (see
+    modules/SubtitleText.py). Never fails the fetch: if the stats can't be computed (e.g. a
+    tokenizer that isn't installed yet), the row is left for build_subtitle_stats.py to fill in.
+    Runs in a savepoint, so a failed insert doesn't abort the caller's transaction.
+    """
+    global _track_stats_warned
+    try:
+        import modules.SubtitleText as ST_TEXT
+        cursor.execute("SELECT coalesce(duration, content_duration) FROM public.videos WHERE id = %s",(video_id,))
+        row = cursor.fetchone()
+        stats,_ = ST_TEXT.analyze(cues,language,row[0] if row else None)
+    except Exception as e:
+        if not _track_stats_warned:
+            LOG.logger.warning(f"Subtitle stats skipped ({type(e).__name__}: {e}); build_subtitle_stats.py will fill them in. Not repeated this run.")
+            _track_stats_warned = True
+        return
+    cursor.execute("SAVEPOINT track_stats")
+    try:
+        DB.UpsertTrackStats(cursor,[{"track_id":track_id,**stats}])
+        cursor.execute("RELEASE SAVEPOINT track_stats")
+    except Exception as e:
+        cursor.execute("ROLLBACK TO SAVEPOINT track_stats")
+        LOG.logger.warning(f"{video_id}: Subtitle stats not written ({type(e).__name__}: {e}).")
+
 _ORIG_SUFFIX = "-orig"
 
 def _pick_native_track(info:dict[str,Any]) -> str|None:
@@ -1492,6 +1520,7 @@ class YT_API:
                                         f"{CFG.SUBTITLE_TAG}/{object_name}.json",ytdlp_version)
         DB.ReplaceSubtitleCues(_db.cursor,track_id,cues)
         DB.UpdateEntry(_db.cursor,"videos","caption_source_language",language,"id",video_id)
+        _record_track_stats(_db.cursor,track_id,video_id,language,cues)
         if language in ("en","id"):
             total_words = sum(len(cue["text"].split()) for cue in cues)
             speech_duration_ms = sum(cue["end_ms"] - cue["start_ms"] for cue in cues)

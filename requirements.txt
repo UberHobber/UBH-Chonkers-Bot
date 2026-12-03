@@ -35,3 +35,6 @@ boto3==1.44.3
 duckdb==1.5.6
 numpy==2.5.4
 yt-dlp-ejs==0.8.0
+fugashi==1.5.2
+unidic-lite==1.0.8
+wordfreq==3.1.1
