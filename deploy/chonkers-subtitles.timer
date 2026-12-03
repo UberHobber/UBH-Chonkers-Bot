@@ -1,0 +1,14 @@
+# Starts chonkers-subtitles.service once a day. If a pass is still going at the next start time
+# (the first one, through the backlog, takes days), systemd doesn't start a second copy.
+# Persistent=true catches up on a start missed while the machine was off.
+
+[Unit]
+Description=Daily Chonkers Bot subtitle pass
+
+[Timer]
+OnCalendar=*-*-* 12:00:00
+Persistent=true
+Unit=chonkers-subtitles.service
+
+[Install]
+WantedBy=timers.target

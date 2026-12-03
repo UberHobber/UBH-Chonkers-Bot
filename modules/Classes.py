@@ -1,5 +1,5 @@
 # Native Stuff
-import os,json,gzip,pickle,requests,re,xxhash,threading,queue,time,random,urllib.parse
+import os,json,gzip,html,pickle,requests,re,xxhash,threading,queue,time,random,urllib.parse
 from concurrent.futures import ThreadPoolExecutor,as_completed
 from contextlib import contextmanager
 from typing import Any
@@ -98,14 +98,6 @@ class ChatStats:
         all_chat_stats.existing_messages += self.existing_messages
         all_chat_stats.new_user_ids = all_chat_stats.new_user_ids.union(self.new_user_ids)
         all_chat_stats.exist_user_ids = all_chat_stats.exist_user_ids.union(self.exist_user_ids)
-
-class SubtitleStats:
-    """Statistics about subtitle downloads for a channel run."""
-    def __init__(self) -> None:
-        self.fetched:int = 0
-        self.no_captions:int = 0
-        self.throttled:int = 0
-        self.errors:int = 0
 
 class H3Client():
     def __init__(self) -> None:
@@ -636,7 +628,7 @@ def _is_age_restricted(exc:Exception) -> bool:
     return any(sig in msg for sig in _AGE_RESTRICTED_SIGNATURES)
 
 class _YtdlpSilentLogger:
-    """Swallows all of yt-dlp's own log output. Get_Subtitles already logs the outcomes it
+    """Swallows all of yt-dlp's own log output. Get_Native_Subtitles already logs the outcomes it
     cares about (throttled/age-restricted/no captions/etc.) through modules.logconfig, which
     coordinates properly with an in-progress tqdm bar -- yt-dlp's own error/warning messages
     print straight to stdout/stderr regardless of the quiet/no_warnings options (those only
@@ -656,7 +648,7 @@ class AdaptiveRateLimiter:
     real backfill run, even with per-video retry/backoff, and most of those never recovered
     within CFG.SUBTITLE_MAX_ATTEMPTS. Thread-safe and meant to be a single instance shared
     across every video/worker thread for the whole run (see Subtitles.py),
-    passed into Get_Subtitles's rate_limiter parameter, so it learns whatever pace YouTube is
+    passed into Get_Native_Subtitles's rate_limiter parameter, so it learns whatever pace YouTube is
     actually enforcing right now rather than guessing a constant up front.
 
     Starts at `floor` seconds. Every reported throttle multiplies the current delay by 1.5x
@@ -717,17 +709,49 @@ class SubtitleCircuitBreaker:
     def tripped(self) -> bool:
         return self._consecutive >= self._threshold
 
-def _caption_source_language(info:dict[str,Any]|None,lang:str) -> str|None:
+_GONE_SIGNATURES = ("video unavailable","private video","has been removed","no longer available",
+                    "account associated with this video has been terminated","copyright claim",
+                    "members-only","join this channel")
+
+def _is_gone(exc:Exception) -> bool:
+    """yt-dlp's errors for a video that's unavailable, private, removed or members-only: there's
+    nothing to fetch now, and retrying won't change that."""
+    msg = str(exc).lower()
+    return any(sig in msg for sig in _GONE_SIGNATURES)
+
+_NOT_YET_SIGNATURES = ("will begin","premieres in","premiere will begin","this live event")
+
+def _is_not_yet(exc:Exception) -> bool:
+    """yt-dlp's errors for an upcoming stream or premiere: no captions yet, try a later run."""
+    msg = str(exc).lower()
+    return any(sig in msg for sig in _NOT_YET_SIGNATURES)
+
+_ORIG_SUFFIX = "-orig"
+
+def _pick_native_track(info:dict[str,Any]) -> str|None:
     """
-    The language YouTube transcribed a video in, read from the subtitle track yt-dlp just
-    downloaded for `lang`. YouTube makes one auto-caption transcript per video, and every other
-    language is a machine translation of it: the track's URL carries the transcript's language as
-    `lang` and, when translated, the target as `tlang` (e.g. lang=ja&tlang=en). So `lang` is the
-    source either way -- 'en' means native English. None if yt-dlp didn't report the track.
+    The native auto-caption track yt-dlp selected (subtitleslangs [".*-orig"]): the key in
+    info["requested_subtitles"] ending in '-orig'. YouTube makes one transcript per video, so
+    there's normally exactly one. If there are two (en and en-US), the one matching
+    info["language"] wins, then the first. None means the video has no auto-captions.
     """
-    track:dict[str,Any] = ((info or {}).get("requested_subtitles") or {}).get(lang) or {}
-    query = urllib.parse.parse_qs(urllib.parse.urlparse(track.get("url") or "").query)
-    return (query.get("lang") or [None])[0]
+    keys = sorted(k for k in (info.get("requested_subtitles") or {}) if k.endswith(_ORIG_SUFFIX))
+    if not keys:
+        return None
+    video_language = (info.get("language") or "").lower()
+    for key in keys:
+        if key[:-len(_ORIG_SUFFIX)].lower() == video_language:
+            return key
+    for key in keys:
+        if video_language and _track_language(key)[1] == video_language.split("-")[0]:
+            return key
+    return keys[0]
+
+def _track_language(key:str) -> tuple[str,str]:
+    """('en-US', 'en') for 'en-US-orig': the full tag YouTube gave, and its primary subtag, which
+    is what subtitle_tracks.language stores so 'native en' means the same for en and en-US."""
+    tag = key[:-len(_ORIG_SUFFIX)] if key.endswith(_ORIG_SUFFIX) else key
+    return tag,tag.split("-")[0].lower()
 
 _VTT_TIMESTAMP = re.compile(r'(\d{2,}):(\d{2}):(\d{2})\.(\d{3})\s*-->\s*(\d{2,}):(\d{2}):(\d{2})\.(\d{3})')
 _VTT_TAG = re.compile(r'<[^>]+>')
@@ -754,6 +778,7 @@ def _parse_vtt_cues(vtt_path:str) -> list[dict[str,Any]]:
     "growing" and plain "settled" versions of the same phrase become identical strings), then
     each cue is deduped against the immediately preceding one -- any line it repeats verbatim
     from the previous cue is dropped, and a cue contributing nothing new is skipped entirely.
+    HTML entities are unescaped (YouTube writes its speaker-change marker as &gt;&gt;).
     What's left is the genuinely new text at each cue's own timestamp. Repeats of the same
     word/phrase further apart (i.e. not in adjacent cues) are left alone -- those are real
     recurrences in the video, not parsing artifacts.
@@ -788,7 +813,7 @@ def _parse_vtt_cues(vtt_path:str) -> list[dict[str,Any]]:
     prev_lines:list[str] = []
     seq = 0
     for start_ms,end_ms,raw_text in raw_cues:
-        text = _VTT_TAG.sub("",raw_text).strip()
+        text = html.unescape(_VTT_TAG.sub("",raw_text)).strip()
         if not text:
             continue
         cue_lines = text.split("\n")
@@ -1322,147 +1347,157 @@ class YT_API:
 
         return chat_stats
 
-    def Get_Subtitles(self,video_id:str,bucket:H3Bucket,db=None,rate_limiter:'AdaptiveRateLimiter|None'=None,bar_position:int=1) -> SubtitleStats:
+    def Get_Native_Subtitles(self,video_id:str,channel_id:str,bucket:H3Bucket,db=None,rate_limiter:'AdaptiveRateLimiter|None'=None,legacy_track_id:int|None=None,recently_ended:bool=False,bar_position:int=1) -> str:
         """
-        Downloads YouTube's auto-generated (ASR) subtitles for a video via yt-dlp, parses them
-        into cues, uploads the parsed cue list to S3 as subtitles/{id}.json (same
-        whole-file-replace/versioning behavior as details/{id}.json via _check_and_upload_file),
-        and writes one row per cue into CFG.DB_TABLES["subtitles"].
+        Fetches a video's native auto-caption track (yt-dlp's '<lang>-orig': YouTube's transcript
+        in the language it transcribed the video in) and stores it as the video's native
+        subtitle_tracks row with its subtitle_cues, in one transaction. The parsed cues go to S3 as
+        subtitles/{id}/native.{lang}.json and the original caption file as
+        subtitles/{id}/native.{lang}.vtt.gz, so tracks can be re-parsed later without
+        re-downloading. Sets videos.caption_source_language.
 
-        Retries on failures that look like YouTube throttling (see _is_throttled), with
-        exponential backoff (CFG.SUBTITLE_BACKOFF_BASE ** attempt). Any other failure (no
-        captions available, video unavailable, etc.) is not retried -- it just means this
-        video/language has no subtitles to store.
+        If the video has a pre-track English track (legacy_track_id), the same request classifies
+        it: native English makes it the native track with nothing downloaded; any other language
+        makes it 'translated' and the native track is stored next to it.
 
-        :param video_id: ID of the video to fetch subtitles for.
-        :param bucket: The channel's S3 bucket.
-        :type bucket: H3Bucket
-        :param db: Database connection to use for the insert. Falls back to self.db.
-        :param rate_limiter: Shared AdaptiveRateLimiter to pace requests against and report
-            throttles/successes to. If omitted, no inter-request pacing happens here -- the
-            caller is responsible for spacing calls out itself.
-        :param bar_position: This worker's tqdm bar slot, used to show what stage (rate-limit
-            wait vs. active download) is currently blocking this thread.
-        :return: Stats about what happened for this video.
-        :rtype: SubtitleStats
+        video_subtitle_stats is only written for native 'en' and 'id' tracks for now: its word
+        count splits on spaces, which is meaningless for Japanese. A legacy English track that
+        turns out to be a translation loses its stats row.
+
+        Each attempt waits on rate_limiter first; yt-dlp sleeps CFG.SUBTITLE_EXTRACT_SLEEP before
+        each of its requests. Retries throttles (see _is_throttled) with exponential backoff
+        (CFG.SUBTITLE_BACKOFF_BASE ** attempt).
+
+        :param channel_id: The video's channel_directory.user_id.
+        :param bucket: That channel's S3 bucket.
+        :param db: Database connection to write with (commits on success). Falls back to self.db.
+        :param rate_limiter: Shared AdaptiveRateLimiter to pace against and report to.
+        :param legacy_track_id: The video's legacy track, if it has one.
+        :param recently_ended: The video ended within CFG.SUBTITLE_GRACE_HOURS. No captions then
+            means "not ready yet": nothing is stored, so the next run tries again.
+        :param bar_position: This worker's tqdm bar slot.
+        :return: "fetched", "classified" (legacy track was native English), "translated" (legacy
+            track relabelled and the native track stored), "no_captions", "gone" (unavailable,
+            private, removed or age-restricted) or "deferred" (nothing stored, retried next run).
+        :raises SubtitleThrottled: every attempt was throttled. Any other failure propagates too;
+            the caller records both with DB.RecordSubtitleTrackFailure.
         """
-        stats = SubtitleStats()
         _db = db if db is not None else self.db
-
-        subtitle_object = f"{CFG.SUBTITLE_TAG}/{video_id}.json"
-        object_exists = bucket.check_object_exists(subtitle_object)
-        if isinstance(object_exists,ClientError):
-            raise object_exists
-        if object_exists is True:
-            return stats
-
         url = f"https://www.youtube.com/watch?v={video_id}"
-        all_cues:list[dict[str,Any]] = []
-        source_language_saved = False
+        temp_dir = f"{bucket.local_root}/{CFG.SUBTITLE_TAG}"
+        os.makedirs(temp_dir,exist_ok=True)
+        ytdlp_version = yt_dlp.version.__version__
+        ydl_opts:dict[str,Any] = {
+            "writeautomaticsub": True,
+            "subtitleslangs": [".*-orig"],
+            "subtitlesformat": "vtt",
+            "skip_download": True,
+            "quiet": True,
+            "no_warnings": True,
+            "noprogress": True,
+            "logger": _YtdlpSilentLogger(),
+            "outtmpl": f"{temp_dir}/%(id)s_TEMP.%(ext)s",
+            "sleep_interval_requests": random.uniform(CFG.SUBTITLE_EXTRACT_SLEEP,CFG.SUBTITLE_EXTRACT_SLEEP * (1 + CFG.SUBTITLE_REQUEST_JITTER)),
+            "extractor_retries": CFG.SUBTITLE_MAX_ATTEMPTS,
+            "cookiefile": CFG.COOKIES,
+            "impersonate": _SUBTITLE_IMPERSONATE_TARGET,
+        }
 
-        for lang in CFG.SUBTITLE_LANGUAGES:
-            info:dict[str,Any]|None = None
-            temp_dir = f"{bucket.local_root}/{CFG.SUBTITLE_TAG}"
-            current_delay = rate_limiter.current if rate_limiter is not None else CFG.SUBTITLE_REQUEST_DELAY
-            jitter_ceiling = current_delay * (1 + CFG.SUBTITLE_REQUEST_JITTER)
-            ydl_opts:dict[str,Any] = {
-                "writeautomaticsub": True,
-                "subtitleslangs": [lang],
-                "subtitlesformat": "vtt",
-                "skip_download": True,
-                "quiet": True,
-                "no_warnings": True,
-                "noprogress": True,
-                "logger": _YtdlpSilentLogger(),
-                "outtmpl": f"{temp_dir}/%(id)s_TEMP.%(ext)s",
-                "sleep_interval_subtitles": random.uniform(current_delay,jitter_ceiling),
-                "sleep_interval_requests": random.uniform(current_delay,jitter_ceiling),
-                "extractor_retries": CFG.SUBTITLE_MAX_ATTEMPTS,
-                "cookiefile": CFG.COOKIES,
-                "impersonate": _SUBTITLE_IMPERSONATE_TARGET,
-            }
+        key:str|None = None
+        downloaded = False
+        with Stage_Bar("Subtitles: starting",bar_position) as sub_bar:
+            for attempt in range(1,CFG.SUBTITLE_MAX_ATTEMPTS + 1):
+                if rate_limiter is not None:
+                    sub_bar.set_description_str(f"Subtitles: rate-limit wait (~{rate_limiter.current:.1f}s)")
+                    rate_limiter.wait()
+                try:
+                    sub_bar.set_description_str("Subtitles: reading video")
+                    ydl = yt_dlp.YoutubeDL(ydl_opts) #type:ignore
+                    info = ydl.extract_info(url,download=False) or {}
+                    key = _pick_native_track(info)
+                    # A legacy track that's native English is reused as it is, so it needs no download.
+                    if key is not None and not (legacy_track_id is not None and _track_language(key)[0] == "en"):
+                        sub_bar.set_description_str(f"Subtitles: downloading {key}")
+                        ydl.process_ie_result(info,download=True)
+                        downloaded = True
+                    if rate_limiter is not None and attempt == 1:
+                        rate_limiter.report_success()
+                    break
+                except DownloadError as e:
+                    if _is_throttled(e):
+                        if rate_limiter is not None:
+                            rate_limiter.report_throttled()
+                        if attempt == CFG.SUBTITLE_MAX_ATTEMPTS:
+                            raise SubtitleThrottled(f"{video_id}: Subtitle download throttled after {attempt} attempt(s): {e}")
+                        wait = CFG.SUBTITLE_BACKOFF_BASE ** attempt
+                        LOG.logger.warning(f"{video_id}: Subtitle download throttled, retrying in {wait}s (attempt {attempt}/{CFG.SUBTITLE_MAX_ATTEMPTS}): {e}")
+                        sub_bar.set_description_str(f"Subtitles: throttled, retrying in {wait:.0f}s")
+                        time.sleep(wait)
+                        continue
+                    if _is_age_restricted(e) or _is_gone(e):
+                        LOG.logger.info(f"{video_id}: Unavailable ({str(e)[:120]}), no subtitles.")
+                        DB.UpsertNativeTrack(_db.cursor,video_id,channel_id,"gone",ytdlp_version=ytdlp_version)
+                        _db.database.commit()
+                        return "gone"
+                    if _is_not_yet(e):
+                        return "deferred"
+                    raise
 
-            vtt_path = f"{temp_dir}/{video_id}_TEMP.{lang}.vtt"
+        if key is None:
+            if recently_ended:
+                return "deferred"
+            DB.UpsertNativeTrack(_db.cursor,video_id,channel_id,"no_captions",ytdlp_version=ytdlp_version)
+            _db.database.commit()
+            return "no_captions"
 
-            with Stage_Bar(f"Subtitles ({lang}): starting",bar_position) as sub_bar:
-                for attempt in range(1,CFG.SUBTITLE_MAX_ATTEMPTS + 1):
-                    if rate_limiter is not None:
-                        sub_bar.set_description_str(f"Subtitles ({lang}): rate-limit wait (~{rate_limiter.current:.1f}s)")
-                        rate_limiter.wait()
-                    try:
-                        sub_bar.set_description_str(f"Subtitles ({lang}): downloading (delay ~{current_delay:.1f}s)")
-                        ydl = yt_dlp.YoutubeDL(ydl_opts) #type:ignore
-                        info = ydl.extract_info(url,download=True)
-                        if rate_limiter is not None and attempt == 1:
-                            rate_limiter.report_success()
-                        break
-                    except DownloadError as e:
-                        if _is_age_restricted(e):
-                            # Permanent for this video -- skip immediately rather than burning
-                            # through the throttle retry/backoff loop for something that will
-                            # never succeed no matter how many times it's attempted.
-                            LOG.logger.info(f"{video_id}: Age-restricted, skipping.")
-                            stats.no_captions += 1
-                            vtt_path = None
-                            break
-                        elif _is_throttled(e):
-                            if rate_limiter is not None:
-                                rate_limiter.report_throttled()
-                            if attempt == CFG.SUBTITLE_MAX_ATTEMPTS:
-                                stats.throttled += 1
-                                raise SubtitleThrottled(f"{video_id}: Subtitle download throttled after {attempt} attempt(s): {e}")
-                            wait = CFG.SUBTITLE_BACKOFF_BASE ** attempt
-                            LOG.logger.warning(f"{video_id}: Subtitle download throttled, retrying in {wait}s (attempt {attempt}/{CFG.SUBTITLE_MAX_ATTEMPTS}): {e}")
-                            sub_bar.set_description_str(f"Subtitles ({lang}): throttled, retrying in {wait:.0f}s")
-                            time.sleep(wait)
-                            continue
-                        else:
-                            # Not a throttle signature -- treat as "no captions available" for this
-                            # video/language rather than retrying.
-                            stats.no_captions += 1
-                            vtt_path = None
-                            break
+        language_tag,language = _track_language(key)
 
-            if vtt_path is None or not os.path.isfile(vtt_path):
-                stats.no_captions += 1
-                continue
+        if not downloaded:
+            DB.ClassifyLegacyTrack(_db.cursor,legacy_track_id,language,language_tag,ytdlp_version) #type:ignore
+            DB.UpdateEntry(_db.cursor,"videos","caption_source_language",language,"id",video_id)
+            _db.database.commit()
+            return "classified"
 
-            # Every track is made from the same one-language transcript, so the first track
-            # downloaded tells us the video's language.
-            if not source_language_saved:
-                source_language = _caption_source_language(info,lang)
-                if source_language is not None:
-                    DB.UpdateEntry(_db.cursor,CFG.DB_TABLES["videos"],"caption_source_language",source_language,"id",video_id)
-                    source_language_saved = True
+        vtt_path = f"{temp_dir}/{video_id}_TEMP.{key}.vtt"
+        if not os.path.isfile(vtt_path):
+            raise RuntimeError(f"{video_id}: yt-dlp listed {key} but wrote no caption file")
+        with open(vtt_path,"rb") as file:
+            vtt_bytes = file.read()
+        cues = _parse_vtt_cues(vtt_path)
+        os.remove(vtt_path)
+        if not cues:
+            if recently_ended:
+                return "deferred"
+            DB.UpsertNativeTrack(_db.cursor,video_id,channel_id,"no_captions",ytdlp_version=ytdlp_version)
+            _db.database.commit()
+            return "no_captions"
 
-            cues = _parse_vtt_cues(vtt_path)
-            os.remove(vtt_path)
+        # S3 first: a failed upload leaves no track row, so the video is simply retried.
+        object_name = f"{video_id}/native.{language}"
+        json_temp = f"{temp_dir}/{video_id}_TEMP.json"
+        with open(json_temp,"w",encoding="utf-8") as file:
+            file.write(json.dumps(cues,ensure_ascii=False,indent=1))
+        vtt_temp = f"{temp_dir}/{video_id}_TEMP.vtt.gz"
+        with open(vtt_temp,"wb") as file:
+            # mtime=0 keeps the bytes identical for an identical file, so a re-fetch isn't stored as a new version.
+            file.write(gzip.compress(vtt_bytes,mtime=0))
+        for temp_path,extension in ((json_temp,"json"),(vtt_temp,"vtt.gz")):
+            if _check_and_upload_file(bucket,temp_path,object_name,extension,CFG.SUBTITLE_TAG) == "ERROR":
+                raise RuntimeError(f"{video_id}: Uploading subtitles/{object_name}.{extension} failed")
 
-            for cue in cues:
-                cue["video_id"] = video_id
-                cue["language"] = lang
-                if CFG.GET_MEMBERS_CHAT is False:
-                    cue["channel_id"] = CFG.YT_USER_ID
-            all_cues.extend(cues)
-
-            DB.DeleteEntries(_db.cursor,CFG.DB_TABLES["subtitles"],{"video_id":video_id,"language":lang})
-            if cues:
-                DB.InsertEntries(_db.cursor,CFG.DB_TABLES["subtitles"],cues)
-                total_words = sum(len(cue["text"].split()) for cue in cues)
-                speech_duration_ms = sum(cue["end_ms"] - cue["start_ms"] for cue in cues)
-                DB.RecordSubtitleStats(_db.cursor,video_id,CFG.YT_USER_ID,lang,len(cues),total_words,speech_duration_ms)
-
-        if not all_cues:
-            return stats
-
-        temp_path = f"{bucket.local_root}/{CFG.SUBTITLE_TAG}/{video_id}_TEMP.json"
-        with open(temp_path,'w') as file:
-            file.write(json.dumps(all_cues,indent=4))
-
-        _check_and_upload_file(bucket,temp_path,video_id,"json",CFG.SUBTITLE_TAG)
-
-        stats.fetched += 1
-        return stats
+        if legacy_track_id is not None:
+            DB.ClassifyLegacyTrack(_db.cursor,legacy_track_id,language,language_tag,ytdlp_version)
+            DB.DeleteSubtitleStats(_db.cursor,video_id,"en")
+        track_id = DB.UpsertNativeTrack(_db.cursor,video_id,channel_id,"ok",language,language_tag,len(cues),
+                                        f"{CFG.SUBTITLE_TAG}/{object_name}.json",ytdlp_version)
+        DB.ReplaceSubtitleCues(_db.cursor,track_id,cues)
+        DB.UpdateEntry(_db.cursor,"videos","caption_source_language",language,"id",video_id)
+        if language in ("en","id"):
+            total_words = sum(len(cue["text"].split()) for cue in cues)
+            speech_duration_ms = sum(cue["end_ms"] - cue["start_ms"] for cue in cues)
+            DB.RecordSubtitleStats(_db.cursor,video_id,channel_id,language,len(cues),total_words,speech_duration_ms)
+        _db.database.commit()
+        return "translated" if legacy_track_id is not None else "fetched"
 
     def Get_User_Batch(self,users:list[str],bucket:H3Bucket):
         """Gets data about all users in the list of users. Will keep track of invalid users.
@@ -1683,6 +1718,8 @@ def _check_and_upload_file(bucket:H3Bucket,temp_path:str,file_name:str,file_exte
     hash_set:set[str] = set()
     file_list:list[str] = []
     file_key,file_path = _build_paths(bucket.local_root)
+    # Nested object names (e.g. subtitles/{id}/native.ja.json) need their local folder too.
+    os.makedirs(os.path.dirname(file_path) or ".",exist_ok=True)
 
     try:
         # See if file already exists
@@ -1720,8 +1757,10 @@ def _check_and_upload_file(bucket:H3Bucket,temp_path:str,file_name:str,file_exte
             counter = 1
             next_name,next_path = _build_paths(bucket.local_root,counter)
 
-            # Loop and download files until the next_path doesn't exist
-            next_file_exists = bucket.check_object_exists(next_path)
+            # Loop and download the stored versions until the next numbered key doesn't exist.
+            # Check the S3 key (next_name), not the local path: a local path is never a key, so
+            # checking it always said "free" and every update overwrote _1.
+            next_file_exists = bucket.check_object_exists(next_name)
             if isinstance(next_file_exists,ClientError):
                 raise next_file_exists
             while next_file_exists is True:
@@ -1736,7 +1775,7 @@ def _check_and_upload_file(bucket:H3Bucket,temp_path:str,file_name:str,file_exte
 
                 counter += 1
                 next_name,next_path = _build_paths(bucket.local_root,counter)
-                next_file_exists = bucket.check_object_exists(next_path)
+                next_file_exists = bucket.check_object_exists(next_name)
                 if isinstance(next_file_exists,ClientError):
                     raise next_file_exists
 

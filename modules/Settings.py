@@ -25,17 +25,24 @@ REQUEST_DELAY = 2.0
 # Just process video/chat data and skip fetching auto-generated subtitles.
 SKIP_SUBTITLE_DOWNLOAD = True
 
-# Language codes to request auto-generated subtitles for (yt-dlp subtitleslangs).
-SUBTITLE_LANGUAGES = ["en"]
+# Caption tracks the subtitle pass fetches per video. "native" is YouTube's auto-caption track
+# in the language it transcribed the video in (yt-dlp's "<lang>-orig"), which isn't throttled
+# the way translated tracks are. A translated-English pass ("translated:en") may come later.
+SUBTITLE_TRACKS = ["native"]
 
-# Starting point (floor) for the adaptive delay between subtitle download attempts --
-# separate budget from REQUEST_DELAY above, since yt-dlp and chat_downloader are different
-# clients hitting YouTube at different points in the pipeline. This is only a starting
-# point, not fixed: AdaptiveRateLimiter (modules/Classes.py) grows it automatically whenever
-# a throttle is observed, and slowly relaxes it back down after a long clean streak -- a
-# flat few-second gap was still drawing HTTP 429s on a large fraction of videos during a
-# real backfill run, so guessing one fixed number up front isn't reliable.
-SUBTITLE_REQUEST_DELAY = 22.0
+# Starting point (floor) for the adaptive gap between starting one video's subtitle fetch and
+# the next -- separate budget from REQUEST_DELAY above, since yt-dlp and chat_downloader are
+# different clients hitting YouTube at different points in the pipeline. Only a starting
+# point: AdaptiveRateLimiter (modules/Classes.py) grows it whenever a throttle is observed, and
+# slowly relaxes it back down after a long clean streak. 8s drew no 429s over 300 videos
+# (1,500 requests) in a 2026-12 test; one video's fetch itself takes about 7s.
+SUBTITLE_REQUEST_DELAY = 8.0
+
+# yt-dlp's sleep before each of the ~5 requests one video's fetch makes (watch page, player
+# calls, caption file), with SUBTITLE_REQUEST_JITTER on top. Kept small on purpose: the gap
+# between videos above is the throttle budget. When this was the same 22s as that gap, each
+# video took about two minutes.
+SUBTITLE_EXTRACT_SLEEP = 1.0
 
 # Upper bound the adaptive delay above is allowed to grow to, no matter how much throttling
 # is observed -- a sanity cap so a very strict period slows the run down rather than
@@ -44,13 +51,11 @@ SUBTITLE_REQUEST_DELAY = 22.0
 # (no-cookies) requests appear to need more room than that to fully clear.
 SUBTITLE_REQUEST_DELAY_CEILING = 180.0
 
-# Fraction of extra random jitter added on top of the adaptive delay before it's handed to
-# yt-dlp's sleep_interval_subtitles/sleep_interval_requests options, e.g. 0.2 turns a 30s
-# delay into a random value in [30s, 36s]. Mirrors yt-dlp's own --sleep-interval/
-# --max-sleep-interval randomized-range behavior (actual sleep is random.uniform(min,max))
-# -- sleep_interval_subtitles/sleep_interval_requests have no such range support built in and
-# would otherwise sleep the exact same number of seconds every single time, which is itself
-# a pattern YouTube's throttling can key off of. 0 to disable.
+# Fraction of extra random jitter added on top of SUBTITLE_EXTRACT_SLEEP before it's handed to
+# yt-dlp's sleep_interval_requests option, e.g. 0.2 turns 1s into a random value in [1s, 1.2s].
+# yt-dlp has no range support for that option and would otherwise sleep the exact same number
+# of seconds every time, which is itself a pattern YouTube's throttling can key off of.
+# 0 to disable.
 SUBTITLE_REQUEST_JITTER = 0.2
 
 # Number of attempts for a subtitle download before giving up -- only retried when the
@@ -62,16 +67,17 @@ SUBTITLE_MAX_ATTEMPTS = 5
 # (wait = SUBTITLE_BACKOFF_BASE ** attempt).
 SUBTITLE_BACKOFF_BASE = 5
 
-# Consecutive throttle-exhausted videos (within one channel's run) before giving up on
-# subtitles for the rest of that run, so a blocked IP doesn't get hammered further.
+# Consecutive throttle-exhausted videos (within one subtitle pass) before giving up on
+# subtitles for the rest of that pass, so a blocked IP doesn't get hammered further.
 SUBTITLE_CIRCUIT_BREAKER_THRESHOLD = 3
 
-# Separate throttle-exhausted *runs* (not retries within one run) a single video can rack up
-# before it's given up on permanently (videos.subtitles_processed is forced true). Some videos
-# (seen on a YouTube Short) get a real, consistent 429 from YouTube's caption endpoint on every
-# attempt regardless of pacing/backoff -- not a transient rate limit at all, just a dead end for
-# that one video -- so without this they'd be retried, and burn through SUBTITLE_MAX_ATTEMPTS'
-# worth of backoff, forever.
+# Separate failed *runs* (throttle-exhausted or an unexpected error; not retries within one
+# run) a single video can rack up before it's given up on permanently (its native
+# subtitle_tracks row goes from status 'failed' to 'gave_up'). Some videos (seen on a YouTube
+# Short) get a real, consistent 429 from YouTube's caption endpoint on every attempt regardless
+# of pacing/backoff -- not a transient rate limit at all, just a dead end for that one video --
+# so without this they'd be retried, and burn through SUBTITLE_MAX_ATTEMPTS' worth of backoff,
+# forever.
 SUBTITLE_GIVEUP_AFTER_RUNS = 3
 
 # Number of videos to process in parallel. Download starts are still spaced REQUEST_DELAY apart
@@ -93,8 +99,8 @@ CHAT_REPLAY_GRACE_HOURS = 24
 
 # Same idea as CHAT_REPLAY_GRACE_HOURS above, but for auto-generated (ASR) subtitles --
 # YouTube may not have finished processing captions for a video the instant it stops being
-# live, so a video that comes back with no captions this soon after ending isn't marked
-# subtitles_processed permanently; it's left for a later run to retry. A separate setting
+# live, so a video that comes back with no captions this soon after ending gets no
+# subtitle_tracks row yet; it's left for a later run to retry. A separate setting
 # from CHAT_REPLAY_GRACE_HOURS since caption finalization timing isn't necessarily the same
 # as chat replay finalization timing.
 SUBTITLE_GRACE_HOURS = 24
@@ -123,7 +129,7 @@ HEADLESS = os.environ.get("CHONKERS_HEADLESS","").lower() in ("1","true","yes") 
 DB_VERBOSE = False
 
 # Logging Configuration
-DEBUG_LOG_FILE='Chat_Process_Log' # Used when CONTINUOUS_LOG is set to True
+DEBUG_LOG_FILE = os.environ.get("CHONKERS_LOG_FILE") or 'Chat_Process_Log' # Used when CONTINUOUS_LOG is set to True. Each service needs its own (two processes can't rotate one file)
 LOG_VERBOSE = False # Any debug messages will appear
 LOG_NAME = "LOG" # Log file prefix
 CONTINUOUS_LOG = True # Create one continuous log file and not separate ones per-run

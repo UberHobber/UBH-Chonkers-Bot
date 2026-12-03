@@ -4,3 +4,4 @@ __pycache__
 grafana
 status_*.json
 status_*.json.tmp
+docs
