@@ -53,9 +53,9 @@ Each step is safe to re-run, and each picks up where it left off if it's interru
    - if the channel finished with no errors, hands it to a background thread that prepares and archives its finished chat (steps 3 and 4 below) while the bot moves on to the next channel. The thread shows as the **Archive** slot in the monitor. Turn this off with `AUTO_ARCHIVE = False`.
 
    Shorts are marked done without downloading chat. Live and upcoming streams are left for a later run (`SKIP_LIVESTREAMS`, on by default).
-2. *(Optional)* **Download auto-captions:** `Launch.bat Subtitles.py`. This can run on its own or at the same time as `Main.py`. Captions are always English, so they can all be searched in English. For a video not spoken in English, they're YouTube's machine translation, and `videos.caption_source_language` records which language they were translated from (`en` means native English).
+2. *(Optional)* **Download auto-captions:** `Launch.bat Subtitles.py`. This can run on its own or at the same time as `Main.py`. It fetches each public video's **native** auto-captions: YouTube's transcript in the language it transcribed the video in (Japanese, English, Indonesian…). One queue covers every channel: streams first, then uploads, then Shorts, newest first. Each video is a `subtitle_tracks` row plus its `subtitle_cues`; the `subtitles` view keeps the old flat columns. Older English captions that turn out to be YouTube's machine translation of a non-English video are kept as `kind = 'translated'` tracks, so filter on `kind = 'native'` to search what was actually said. A video takes about 8 seconds (`SUBTITLE_REQUEST_DELAY`).
    - **Needs [deno](https://deno.com) 2.3 or newer on PATH.** yt-dlp uses it, with the `yt-dlp-ejs` package from `requirements.txt`, to solve YouTube's JavaScript challenge. pip can't install it.
-   - **Machine-translated captions are heavily rate-limited by YouTube.** Since mid-2025 YouTube answers most requests for an auto-*translated* track with HTTP 429, even on an IP that hasn't downloaded anything recently. Original-language captions aren't affected. This is a known yt-dlp issue ([#13831](https://github.com/yt-dlp/yt-dlp/issues/13831)) with a fix in progress, so expect English captions for non-English videos to fail or crawl until it ships. The adaptive delay and circuit breaker (`SUBTITLE_*` settings) stop the pass from hammering YouTube meanwhile.
+   - **Machine-translated captions are heavily rate-limited by YouTube.** Since mid-2025 YouTube answers most requests for an auto-*translated* track with HTTP 429 ([yt-dlp #13831](https://github.com/yt-dlp/yt-dlp/issues/13831)). Native captions aren't affected, which is why the pass only fetches those. The adaptive delay and circuit breaker (`SUBTITLE_*` settings) back off if YouTube starts refusing anyway.
 
 Steps 3 and 4 run automatically for every channel that finishes cleanly. Run them by hand for channels that had errors, to catch up after a run with `AUTO_ARCHIVE` off, or for a channel the bot isn't processing. Both scripts accept `--channel "<name>"` to limit them to one channel, and `--dry-run` to report what they'd do without changing anything.
 
@@ -149,7 +149,7 @@ Measured on 2026-10-25, with 1.13B chat messages from 110 channels and 4.6M user
 | A user, in Postgres | ~1.15 KB | Spread over `user_ids`, `user_first_message` and `user_channel_activity` |
 | Chat in Postgres before it's archived | ~370 B per message | Freed when the channel is archived |
 | `video_user_seen` | ~12 B per message | The largest Postgres table that never shrinks (16 GB at 1.13B messages) |
-| Subtitles | ~0.23 GB per 1,000 stream hours | English captions only |
+| Subtitles | ~0.09 GB per 1,000 hours of video | Native captions in any language (measured 2026-12); a search index on the text would add 0.05–0.08 |
 
 How much chat a channel produces depends mostly on its branch. Finished channels averaged about 14k messages per stream hour for JP, 8.6k for EN, 3.3k for ID, 2.7k for Stars EN and 0.9k for Stars.
 

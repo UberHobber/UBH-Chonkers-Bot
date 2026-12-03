@@ -1,6 +1,6 @@
 # Plan: native-language auto-subtitles
 
-Status: **shelved** (2026-10-25). Kept as research for a possible separate native-language subtitles section later.
+Status: **superseded 2026-12-01** by [subtitles_overhaul_plan.md](subtitles_overhaul_plan.md), which fetches native tracks first and adds English translations later as a separate track. The findings below still apply. (Shelved 2026-10-25; kept as research.)
 
 **Decision:** `subtitles` stays English for every video. Subtitles exist to be searched, and searching in English is what's needed for now. So `CFG.SUBTITLE_LANGUAGES = ["en"]` is kept on purpose. For videos not transcribed in English, that means YouTube's machine translation of its native captions (finding 1 below), and that's accepted. JP and Stars channels can be turned on as they are.
 

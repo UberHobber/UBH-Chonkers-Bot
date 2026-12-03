@@ -13,49 +13,58 @@ import modules.Status as ST
 import modules.Alerts as AL
 
 """
-Runs the subtitle-download pass for every channel, independent of chat/video processing.
+Runs the subtitle pass: fetches each public video's native auto-caption track (YouTube's
+transcript in the language it transcribed the video in) into subtitle_tracks/subtitle_cues,
+independent of chat/video processing.
 
-Subtitle downloads used to run inline inside Main.py's per-video worker pool, right after
-that video's chat messages. Because subtitle requests are paced by a single AdaptiveRateLimiter
-shared across every worker thread (a real gap enforced globally, backing off from
-CFG.SUBTITLE_REQUEST_DELAY up to CFG.SUBTITLE_REQUEST_DELAY_CEILING under throttling), a
-worker blocked waiting on that shared limiter was a worker not fetching the next video's
-chat -- chat throughput was being slowed by a YouTube limit that has nothing to do with chat.
-
-This module runs as its own pass instead, driven by the videos.subtitles_processed column
-rather than being tied to a video's chat-processing lifecycle. Two ways to run it:
+Subtitle downloads used to run inline inside Main.py's per-video worker pool. Because subtitle
+requests are paced by a single AdaptiveRateLimiter (a real gap enforced globally, backing off
+from CFG.SUBTITLE_REQUEST_DELAY up to CFG.SUBTITLE_REQUEST_DELAY_CEILING under throttling), a
+worker waiting on it was a worker not fetching the next video's chat. So this is its own pass,
+driven by subtitle_tracks: a video is queued while it has no native track row, or one whose
+last run failed (see DB.GetSubtitleQueue). Two ways to run it:
 
     1. In-process, as the last step of Main.py (honors CFG.SKIP_SUBTITLE_DOWNLOAD). Module-level
        code here is side-effect-free (no top-level DB/S3 connections) since Main.py imports
        this module and reuses its already-open db/s3/yt.
-    2. Standalone: `python Subtitles.py`. Ignores CFG.SKIP_SUBTITLE_DOWNLOAD (running this
-       script at all is the opt-in), so Main.py can run with subtitles skipped while this
-       fills them in separately -- either on its own or at the same time as Main.py.
+    2. Standalone: `python Subtitles.py` (on a server: deploy/chonkers-subtitles.service, on its
+       own timer). Ignores CFG.SKIP_SUBTITLE_DOWNLOAD (running this script at all is the
+       opt-in), so Main.py can run with subtitles skipped while this fills them in separately --
+       either on its own or at the same time as Main.py. Covers every channel in
+       channel_directory, including ones with process = false; Main.py's in-process pass only
+       covers the channels it processes.
 
-Running alongside Main.py is safe: this pass only touches the subtitles/video_subtitle_stats
-tables and the videos.subtitles_processed/subtitles_fail_count columns, none of which Main.py
-writes, and it stages files under its own local folder (see _local_root) so neither process's
-end-of-channel rmtree deletes the other's in-flight files. Don't run two subtitle passes at
-once (e.g. this script plus Main.py with SKIP_SUBTITLE_DOWNLOAD = False) -- they'd share that
-folder and race on the same videos.
+One queue spans every channel in channel_names: streams, then uploads, then Shorts, newest
+first, so a long backlog fills in what people search most first. Each channel's S3 bucket is
+opened once and cached. Videos that still have a pre-track English ('legacy') track are
+classified by the same request (native English, or a translation of the native track).
+
+Running alongside Main.py is safe: this pass only writes subtitle_tracks, subtitle_cues,
+video_subtitle_stats and videos.caption_source_language, none of which Main.py writes, and it
+stages files under its own local folder (see _local_root) so Main.py's end-of-channel rmtree
+can't delete its in-flight files. Don't run two subtitle passes at once (e.g. this script plus
+Main.py with SKIP_SUBTITLE_DOWNLOAD = False) -- they'd share that folder and race on the same
+videos. Members-only videos are never queued; a members chat pass (CFG.GET_MEMBERS_CHAT) skips
+this pass entirely.
 """
 
-def _local_root() -> str:
+def _local_root(db_suffix:str) -> str:
     """
-    Local staging folder for the currently selected channel's subtitle files. A sibling of
-    CFG.LOCAL_DATA_PATH rather than inside it, since Main.py rmtree's LOCAL_DATA_PATH at the
-    end of each channel and this pass may be running concurrently in another process.
+    Local staging folder for one channel's subtitle files. Outside CFG.LOCAL_DATA_PATH, since
+    Main.py rmtree's that folder at the end of each channel and this pass may be running
+    concurrently in another process.
     """
-    return f"{CFG.LOCAL_DATA_PATH}_{CFG.SUBTITLE_TAG}"
+    return f"{CFG.DATA_DIRECTORY}/_{CFG.SUBTITLE_TAG}_staging/{db_suffix}"
 
 def run(db:DB.PostgresClass, s3:C.H3Client, yt:C.YT_API, channel_names:list[str], force:bool=False) -> None:
     """
-    Subtitle catch-up pass for every channel in channel_names.
+    Subtitle pass over every channel in channel_names, as one queue.
 
     Processes videos one at a time on the calling thread -- the shared AdaptiveRateLimiter
-    already serializes every subtitle attempt to one request every CFG.SUBTITLE_REQUEST_DELAY
-    (-180)s, so extra workers would add no throughput. Staying on the calling thread also
-    means Ctrl+C stops the run right away instead of a pool draining its queued videos first.
+    already serializes every fetch to one every CFG.SUBTITLE_REQUEST_DELAY (or more) seconds,
+    so extra workers would add no throughput. Staying on the calling thread also means Ctrl+C
+    stops the run right away; each video is written in one transaction, so at most the video in
+    progress is left undone, and it's simply queued again next run.
 
     :param force: Run even if CFG.SKIP_SUBTITLE_DOWNLOAD is set. Used by the standalone entry point.
     :type force: Boolean
@@ -63,84 +72,82 @@ def run(db:DB.PostgresClass, s3:C.H3Client, yt:C.YT_API, channel_names:list[str]
     if CFG.SKIP_SUBTITLE_DOWNLOAD and not force:
         LOG.logger.info("Skipping subtitle pass (CFG.SKIP_SUBTITLE_DOWNLOAD).")
         return
+    if CFG.GET_MEMBERS_CHAT:
+        LOG.logger.info("Skipping subtitle pass: it covers public videos only, and this is a members chat pass.")
+        return
 
-    subtitle_rate_limiter = C.AdaptiveRateLimiter(CFG.SUBTITLE_REQUEST_DELAY,CFG.SUBTITLE_REQUEST_DELAY_CEILING)
+    channels = {CFG.CHANNEL_DIRECTORY[name]["user_id"]:name for name in channel_names}
+    videos = DB.GetSubtitleQueue(db.cursor,list(channels))
+    db.database.commit()
+    LOG.logger.info(f"Subtitle pass: {len(videos):,} video(s) queued across {len(channels)} channel(s).")
+    if not videos:
+        return
+
+    rate_limiter = C.AdaptiveRateLimiter(CFG.SUBTITLE_REQUEST_DELAY,CFG.SUBTITLE_REQUEST_DELAY_CEILING)
+    breaker = C.SubtitleCircuitBreaker(CFG.SUBTITLE_CIRCUIT_BREAKER_THRESHOLD)
     worker_db = DB.PostgresClass()
+    buckets:dict[str,C.H3Bucket|None] = {}
+    tally = {"fetched":0,"classified":0,"translated":0,"no_captions":0,"gone":0,"deferred":0,"failed":0,"gave_up":0,"skipped":0}
     BAR_POSITION = 1
 
-    for channel_name in channel_names:
-        CFG.select_channel(channel_name)
-        if CFG.GET_MEMBERS_CHAT:
-            # Standalone runs don't go through Main.py's channel loop, which normally creates these.
-            DB.EnsureMembersTables(db.cursor,CFG.CHANNEL_SUFFIX)
-            db.database.commit()
-        LOG.logger.info(f"Subtitle pass: {channel_name}")
-        ST.set_info(channel=channel_name,channel_progress=f"{channel_names.index(channel_name) + 1}/{len(channel_names)}",phase="Subtitle pass")
-        local_root = _local_root()
-        try:
-            channel_bucket = C.H3Bucket(s3.client,CFG.CHANNEL_SUFFIX,local_root)
-        except C.BucketUnavailableError:
-            LOG.logger.error(f"Skipping subtitle pass for {channel_name}: bucket unavailable.")
-            continue
-        os.makedirs(f"{local_root}/{CFG.SUBTITLE_TAG}",exist_ok=True)
-
-        breaker = C.SubtitleCircuitBreaker(CFG.SUBTITLE_CIRCUIT_BREAKER_THRESHOLD)
-        videos = DB.GetVideosNeedingSubtitles(db.cursor,CFG.DB_TABLES["videos"],CFG.YT_USER_ID,CFG.GET_MEMBERS_CHAT)
-        tally = {"fetched":0,"no_captions":0,"deferred":0,"throttled":0,"errors":0}
-
-        def process_subtitle(video:dict) -> None:
-            video_id = video["id"]
-            ST.set_task(BAR_POSITION,video_id)
+    def bucket_for(channel_id:str) -> C.H3Bucket|None:
+        if channel_id not in buckets:
+            db_suffix = CFG.CHANNEL_DIRECTORY[channels[channel_id]]["db_suffix"]
             try:
-                stats = yt.Get_Subtitles(video_id,channel_bucket,db=worker_db,rate_limiter=subtitle_rate_limiter,bar_position=BAR_POSITION)
-                breaker.record_success()
+                buckets[channel_id] = C.H3Bucket(s3.client,db_suffix,_local_root(db_suffix))
+            except C.BucketUnavailableError:
+                LOG.logger.error(f"Subtitle pass: {channels[channel_id]}'s bucket is unavailable, skipping its videos.")
+                buckets[channel_id] = None
+        return buckets[channel_id]
 
-                # Same "just ended, maybe not finalized yet" grace period chat already gives
-                # NoChatReplay (CFG.CHAT_REPLAY_GRACE_HOURS) -- YouTube may not have finished
-                # generating auto-captions the instant a video stops being live, so don't
-                # permanently give up on a video that recently ended just because this
-                # attempt came back empty.
-                now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
-                recently_ended = video["end_time"] is not None and (now_utc - video["end_time"]) < timedelta(hours=CFG.SUBTITLE_GRACE_HOURS)
-                if stats.fetched > 0 or not recently_ended:
-                    DB.UpdateEntry(worker_db.cursor,CFG.DB_TABLES["videos"],"subtitles_processed",True,"id",video_id)
-                    worker_db.database.commit()
-                    tally["fetched" if stats.fetched > 0 else "no_captions"] += 1
-                else:
-                    tally["deferred"] += 1
-                    LOG.logger.info(f"{video_id}: No captions yet, video ended recently -- will retry next run.")
-            except C.SubtitleThrottled:
-                tally["throttled"] += 1
-                breaker.record_throttle()
-                worker_db.database.rollback()
-                gave_up = DB.RecordSubtitleThrottle(worker_db.cursor,CFG.DB_TABLES["videos"],video_id,CFG.SUBTITLE_GIVEUP_AFTER_RUNS)
-                worker_db.database.commit()
-                if gave_up:
-                    LOG.logger.warning(f"{video_id}: Throttled on {CFG.SUBTITLE_GIVEUP_AFTER_RUNS} separate runs now -- giving up on this video's subtitles permanently.")
-                else:
-                    LOG.logger.warning(f"{video_id}: Subtitle download throttled, giving up on this video for this run.")
-            except Exception as e:
-                tally["errors"] += 1
-                worker_db.database.rollback()
-                LOG.logger.error(f"{video_id}: Subtitle download error: {e}")
-            finally:
-                ST.set_task(BAR_POSITION,None)
-
+    def process_subtitle(video:dict) -> None:
+        video_id,channel_id = video["id"],video["channel_id"]
+        bucket = bucket_for(channel_id)
+        if bucket is None:
+            tally["skipped"] += 1
+            return
+        ST.set_task(BAR_POSITION,video_id)
+        # YouTube may not have finished generating auto-captions the instant a video stops being
+        # live: within CFG.SUBTITLE_GRACE_HOURS, no captions means "try again next run".
+        now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
+        recently_ended = video["end_time"] is not None and (now_utc - video["end_time"]) < timedelta(hours=CFG.SUBTITLE_GRACE_HOURS)
         try:
-            with LOG.TQDM_Logging():
-                with ST.Bar(desc='Subtitles Processed',total=len(videos),bar_format='{desc}: {n_fmt}/{total_fmt}',ncols=80,position=0,leave=False) as bar:
-                    for video in videos:
-                        if breaker.tripped:
-                            LOG.logger.warning(f"Circuit breaker tripped -- skipping the remaining {len(videos) - bar.n:,} video(s) for {channel_name} this run.")
-                            break
-                        process_subtitle(video)
-                        bar.update(1)
+            outcome = yt.Get_Native_Subtitles(video_id,channel_id,bucket,db=worker_db,rate_limiter=rate_limiter,
+                                              legacy_track_id=video["legacy_track_id"],recently_ended=recently_ended,
+                                              bar_position=BAR_POSITION)
+            breaker.record_success()
+            tally[outcome] += 1
+        except Exception as e:
+            throttled = isinstance(e,C.SubtitleThrottled)
+            if throttled:
+                breaker.record_throttle()
+                LOG.logger.warning(f"{video_id}: Subtitle download throttled, giving up on this video for this run.")
+            else:
+                LOG.logger.error(f"{video_id}: Subtitle download error: {e}")
+            worker_db.database.rollback()
+            gave_up = DB.RecordSubtitleTrackFailure(worker_db.cursor,video_id,channel_id,CFG.SUBTITLE_GIVEUP_AFTER_RUNS)
+            worker_db.database.commit()
+            tally["gave_up" if gave_up else "failed"] += 1
+            if gave_up:
+                LOG.logger.warning(f"{video_id}: Failed on {CFG.SUBTITLE_GIVEUP_AFTER_RUNS} separate runs now -- giving up on this video's subtitles.")
         finally:
-            shutil.rmtree(local_root,ignore_errors=True)
+            ST.set_task(BAR_POSITION,None)
 
-        LOG.logger.info(f"{channel_name}: {tally['fetched']:,} fetched, {tally['no_captions']:,} no captions, {tally['deferred']:,} deferred, {tally['throttled']:,} throttled, {tally['errors']:,} error(s) out of {len(videos):,} video(s).")
+    ST.set_info(channel="All channels",channel_progress="",phase="Subtitle pass")
+    try:
+        with LOG.TQDM_Logging():
+            with ST.Bar(desc='Subtitles Processed',total=len(videos),bar_format='{desc}: {n_fmt}/{total_fmt}',ncols=80,position=0,leave=False) as bar:
+                for video in videos:
+                    if breaker.tripped:
+                        LOG.logger.warning(f"Circuit breaker tripped -- skipping the remaining {len(videos) - bar.n:,} video(s) this run.")
+                        break
+                    process_subtitle(video)
+                    bar.update(1)
+    finally:
+        shutil.rmtree(f"{CFG.DATA_DIRECTORY}/_{CFG.SUBTITLE_TAG}_staging",ignore_errors=True)
+        worker_db.Close()
 
-    LOG.logger.info("Subtitle pass complete.\n")
+    LOG.logger.info("Subtitle pass complete: " + ", ".join(f"{count:,} {name.replace('_',' ')}" for name,count in tally.items() if count) + f" out of {len(videos):,} video(s).\n")
 
 if __name__ == "__main__":
     # Standalone invocation needs its own bootstrap, same as Main.py's top.
@@ -153,4 +160,8 @@ if __name__ == "__main__":
     CFG.load_channel_directory(db.cursor)
     s3 = C.H3Client()
     yt = C.YT_API(db)
-    run(db,s3,yt,CFG.CHANNELS_TO_PROCESS,force=True)
+    # Every channel, including ones no longer processed for chat (channel_directory.process =
+    # false, e.g. graduated talents): their videos still need native captions, and their older
+    # English tracks still need classifying. PROCESS_ALL = False limits it to CHANNEL_SELECTION.
+    channel_names = list(CFG.CHANNEL_DIRECTORY) if CFG.PROCESS_ALL else [CFG.CHANNEL_SELECTION]
+    run(db,s3,yt,channel_names,force=True)

@@ -22,10 +22,13 @@ Later files have foreign keys pointing at tables created by earlier ones:
 5. `emotes.sql`
 6. `messages.sql` — must come before `nicknames.sql`
 7. `nicknames.sql`
-8. `subtitles.sql`
+8. `subtitles.sql` — `subtitle_tracks` (one row per video and caption track; FKs to `videos`,
+   step 3, and `channel_directory`, step 1), `subtitle_cues`, and the `subtitles` view over them,
+   which keeps the old flat table's columns. Its anchor is the `subtitles` view. The pre-track
+   table, renamed `subtitles_legacy` in 2026-12, isn't in this file: a fresh database doesn't need it.
 9. `video_subtitle_stats.sql` — its `record_subtitle_stats()` FKs `video_subtitle_stats` to
-   `videos` (step 3) and `channel_directory` (step 1); doesn't touch `subtitles` itself, but
-   fits here topically since it's `subtitles`' rollup table.
+   `videos` (step 3) and `channel_directory` (step 1); doesn't read the cues itself, but
+   fits here topically since it's the subtitles' rollup table.
 10. `user_channel_activity_stats.sql` — must come before `video_message_stats.sql`:
     `record_message_stats()`/`record_message_stats_batch()` (defined in the latter) write to
     `user_first_message`/`user_channel_activity` (defined in the former, renamed from

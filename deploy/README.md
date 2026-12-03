@@ -6,7 +6,9 @@ These files run `Main.py` once a day as a systemd service, with no screen or con
 |---|---|
 | `chonkers-bot.service` | One run of `Main.py` |
 | `chonkers-bot.timer` | Starts that run every day at 04:00 |
-| `chonkers-bot-alert@.service` + `notify_failure.py` | Posts the last log lines to the webhook if the run fails in a way the bot can't report itself (out-of-memory kill, killed after a stop timeout) |
+| `chonkers-subtitles.service` | One subtitle pass (`Subtitles.py`): native auto-captions for every channel's public videos. Independent of the chat run; the two can overlap. Its log is `Subtitles_Log.log`. |
+| `chonkers-subtitles.timer` | Starts that pass every day at 12:00. The first pass works through the whole backlog (about two weeks); while it runs, the daily starts are skipped. |
+| `chonkers-bot-alert@.service` + `notify_failure.py` | Posts the last log lines to the webhook if a run fails in a way the bot can't report itself (out-of-memory kill, killed after a stop timeout). Used by both services. |
 
 The paths below match the examples in the unit files. Change both together if you use different ones.
 
@@ -68,6 +70,14 @@ The paths below match the examples in the unit files. Change both together if yo
    sudo systemctl enable --now chonkers-bot.timer
    systemctl list-timers chonkers-bot.timer
    ```
+10. **Subtitles (optional), the same way:** needs deno (step 6).
+    ```
+    sudo cp deploy/chonkers-subtitles.service deploy/chonkers-subtitles.timer /etc/systemd/system/
+    sudo systemctl daemon-reload
+    sudo systemctl start --no-block chonkers-subtitles
+    tail -f /var/log/chonkers-bot/Subtitles_Log.log
+    sudo systemctl enable --now chonkers-subtitles.timer
+    ```
 
 ## Day to day
 
@@ -79,7 +89,8 @@ The paths below match the examples in the unit files. Change both together if yo
 | Console output and crashes | `journalctl -u chonkers-bot` |
 | Start a run now | `sudo systemctl start --no-block chonkers-bot` |
 | Stop a run | `sudo systemctl stop chonkers-bot`. Videos in progress are left for the next run, the same as Ctrl+C. |
-| Update the code | `cd /opt/chonkers-bot && sudo -u chonkers git pull`. Takes effect on the next run. |
+| Stop or start the subtitle pass | `sudo systemctl stop chonkers-subtitles` / `sudo systemctl start --no-block chonkers-subtitles`. A stopped pass resumes where it left off. |
+| Update the code | `cd /opt/chonkers-bot && sudo -u chonkers git pull`. Takes effect on the next run. If `requirements.txt` changed, also run `sudo -u chonkers .venv/bin/pip install -r requirements.txt` (e.g. a new yt-dlp pin). |
 | Test the failure alert | `sudo systemctl start chonkers-bot-alert@chonkers-bot.service` |
 
 ## What alerts look like
@@ -101,5 +112,6 @@ The unit files set these. All are optional, and each falls back to the value in 
 | `CHONKERS_DATA_DIR` | `QUICK_SETTINGS_DATA` |
 | `CHONKERS_SECRETS_DIR` | `QUICK_SETTINGS_SECRET` |
 | `CHONKERS_LOG_DIR` | `LOG_DIRECTORY`, and turns file logging on |
+| `CHONKERS_LOG_FILE` | `DEBUG_LOG_FILE`, the log's file name. The subtitle service uses its own. |
 | `CHONKERS_STATUS_DIR` | `STATUS_DIRECTORY` |
 | `CHONKERS_HEADLESS` | `1` = never show dialogs or open a browser. Already assumed on Linux when there's no display. |

@@ -5,6 +5,7 @@ from typing import Any,LiteralString
 
 # Installed Stuff
 import psycopg2
+import psycopg2.extras
 from psycopg2 import sql
 
 # Other Project Files
@@ -570,17 +571,19 @@ def ReplaceVideoTags(cursor:psycopg2.extensions.cursor,table:str,video_id:str,ch
 def RecordSubtitleStats(cursor:psycopg2.extensions.cursor,video_id:str,channel_id:str,language:str,total_subtitles:int,total_words:int,speech_duration_ms:int) -> None:
     """
     Upserts video_subtitle_stats for one video/language from precomputed totals. Call this once
-    per video/language right after its cues are written -- see Get_Subtitles in modules/Classes.py,
-    which already has the parsed cue list in memory and passes its totals straight through rather
-    than reading them back from the subtitles table.
+    per video/language right after its cues are written -- see Get_Native_Subtitles in
+    modules/Classes.py, which already has the parsed cue list in memory and passes its totals
+    straight through rather than reading them back from subtitle_cues. Until per-track stats
+    replace this table, only native 'en' and 'id' tracks are recorded: total_words splits on
+    spaces, which is meaningless for Japanese.
 
     :param cursor: Database cursor object to execute commands.
     :type cursor: Cursor
     :param video_id: The video these subtitles belong to.
     :type video_id: String
-    :param channel_id: The channel the video belongs to (CFG.YT_USER_ID).
+    :param channel_id: The channel the video belongs to (channel_directory.user_id).
     :type channel_id: String
-    :param language: Caption language code (yt-dlp subtitleslangs entry).
+    :param language: The track's language (subtitle_tracks.language).
     :type language: String
     :param total_subtitles: Number of cues parsed for this video/language.
     :type total_subtitles: Integer
@@ -807,6 +810,8 @@ _CORE_SQL_FILES = [
     ("emotes","emotes"),
     ("messages","messages"),
     ("nicknames","nicknames"),
+    # Anchored on the subtitles view, not subtitle_tracks: a database still on the old flat
+    # subtitles table must not run this file (its CREATE VIEW subtitles would fail at startup).
     ("subtitles","subtitles"),
     ("video_subtitle_stats","video_subtitle_stats"),
     ("user_channel_activity_stats","user_channel_activity"),
@@ -932,53 +937,130 @@ def GetEntries(cursor:psycopg2.extensions.cursor,table:str,columns:str='*',filte
 
     return results
 
-def GetVideosNeedingSubtitles(cursor:psycopg2.extensions.cursor,videos_table:str,channel_id:str,members:bool) -> list[dict[str,Any]]:
+def GetSubtitleQueue(cursor:psycopg2.extensions.cursor,channel_ids:list[str]) -> list[dict[str,Any]]:
     """
-    Videos for a channel that don't have subtitles yet and aren't currently live. Custom SQL
-    rather than GetEntries() -- GetEntries only ANDs plain equality filters, which can't
-    express "livestream IS NOT TRUE" (must include NULL rows for older/edge-case videos where
-    livestream was never set -- the column is nullable, and existing code always guards with
-    != True, never == False, for this reason).
+    Public videos of the given channels that still need a native subtitle fetch: no native
+    subtitle_tracks row yet, or one whose last run failed (status 'failed', still under
+    CFG.SUBTITLE_GIVEUP_AFTER_RUNS). Skips videos that are live or still upcoming
+    (livestream IS NOT TRUE also keeps the NULLs of older rows) and login-required ones, which
+    can't be fetched anonymously. Ordered streams, then uploads, then Shorts, newest first within
+    each, so the backlog fills in the videos people search most first.
 
-    Returns id + end_time (not just id) so the caller can tell a video that JUST stopped being
-    live (auto-captions may not be finalized yet -- see CFG.SUBTITLE_GRACE_HOURS) apart from
-    one that's been done processing for a while.
+    legacy_track_id is the video's pre-track English track, if it has one: the fetch then
+    classifies it as native or translated instead of storing a second copy.
 
     :param cursor: Database cursor object to execute commands.
-    :param videos_table: CFG.DB_TABLES["videos"].
-    :param channel_id: CFG.YT_USER_ID for the channel being processed.
-    :param members: CFG.GET_MEMBERS_CHAT -- videos.members distinguishes public vs
-        members-only rows within the single unified videos table.
-    :return: List of {"id":..., "end_time":...} dicts.
+    :param channel_ids: channel_directory.user_id of each channel to include.
+    :return: List of {"id", "channel_id", "end_time", "legacy_track_id"} dicts.
     """
-    query = f'SELECT id,end_time FROM {videos_table} WHERE channel_id = %s AND members = %s AND subtitles_processed = false AND livestream IS NOT TRUE'
+    query = """
+        SELECT v.id, v.channel_id, v.end_time, l.track_id AS legacy_track_id
+        FROM public.videos v
+        LEFT JOIN public.subtitle_tracks n ON n.video_id = v.id AND n.kind = 'native'
+        LEFT JOIN public.subtitle_tracks l ON l.video_id = v.id AND l.kind = 'legacy'
+        WHERE v.channel_id = ANY(%s) AND v.members = false AND v.livestream IS NOT TRUE
+          AND v.login_required = false
+          AND (n.track_id IS NULL OR n.status = 'failed')
+        ORDER BY CASE v.video_type WHEN 'stream' THEN 0 WHEN 'upload' THEN 1 WHEN 'short' THEN 2 ELSE 3 END,
+                 coalesce(v.start_time, v.publishedat) DESC NULLS LAST, v.id
+    """
     if CFG.DB_VERBOSE == True:
         LOG.logger.info(query)
-    cursor.execute(query,(channel_id,members))
+    cursor.execute(query,(channel_ids,))
     columns = [d[0] for d in cursor.description]
     return [dict(zip(columns,row)) for row in cursor.fetchall()]
 
-def RecordSubtitleThrottle(cursor:psycopg2.extensions.cursor,videos_table:str,video_id:str,give_up_after:int) -> bool:
+def UpsertNativeTrack(cursor:psycopg2.extensions.cursor,video_id:str,channel_id:str,status:str,language:str|None=None,language_tag:str|None=None,cue_count:int=0,s3_key:str|None=None,ytdlp_version:str|None=None) -> int:
     """
-    Increments videos.subtitles_fail_count for a video whose subtitle download exhausted every
-    retry this run with throttling (see SubtitleThrottled in Classes.py). Once give_up_after
-    separate runs have each ended in a throttle for this video, flips subtitles_processed to
-    true so it stops being re-queued forever -- some videos get a real, consistent 429 from
-    YouTube's caption endpoint no matter how the request is paced (seen on a YouTube Short),
-    which no amount of retrying within a run will ever get past.
+    Creates or updates a video's native subtitle_tracks row and returns its track_id. Used for a
+    fresh fetch ('ok', with the track's language) and for the end states 'no_captions' and
+    'gone'. fail_count is kept as history. Caller is responsible for committing.
 
-    :param cursor: Database cursor object to execute commands.
-    :param videos_table: CFG.DB_TABLES["videos"].
-    :param video_id: ID of the video that was just throttled.
-    :param give_up_after: CFG.SUBTITLE_GIVEUP_AFTER_RUNS.
-    :return: True if this call tipped the video over the threshold and gave up on it permanently.
+    :param status: 'ok', 'no_captions' or 'gone' (failures go through RecordSubtitleTrackFailure).
+    :param language: Primary language subtag ('en' for en-US); required for 'ok'.
+    :param language_tag: The full code YouTube gave, without '-orig'.
+    :return: track_id of the native row.
     """
-    query = f'UPDATE {videos_table} SET subtitles_fail_count = subtitles_fail_count + 1 WHERE id = %s RETURNING subtitles_fail_count'
+    query = """
+        INSERT INTO public.subtitle_tracks (video_id, channel_id, kind, language, language_tag, source_language,
+                                            status, cue_count, fetched_at, ytdlp_version, s3_key)
+        VALUES (%(video_id)s, %(channel_id)s, 'native', %(language)s, %(language_tag)s, %(language)s,
+                %(status)s, %(cue_count)s, now(), %(ytdlp_version)s, %(s3_key)s)
+        ON CONFLICT (video_id) WHERE kind = 'native' DO UPDATE
+        SET language = EXCLUDED.language, language_tag = EXCLUDED.language_tag, source_language = EXCLUDED.source_language,
+            status = EXCLUDED.status, cue_count = EXCLUDED.cue_count, fetched_at = EXCLUDED.fetched_at,
+            ytdlp_version = EXCLUDED.ytdlp_version, s3_key = EXCLUDED.s3_key
+        RETURNING track_id
+    """
+    values = {"video_id":video_id,"channel_id":channel_id,"language":language,"language_tag":language_tag,
+              "status":status,"cue_count":cue_count,"ytdlp_version":ytdlp_version,"s3_key":s3_key}
     if CFG.DB_VERBOSE == True:
         LOG.logger.info(query)
-    cursor.execute(query,(video_id,))
-    fail_count = cursor.fetchone()[0]
-    gave_up = fail_count >= give_up_after
-    if gave_up:
-        cursor.execute(f'UPDATE {videos_table} SET subtitles_processed = true WHERE id = %s',(video_id,))
-    return gave_up
+        LOG.logger.info(values)
+    cursor.execute(query,values)
+    return cursor.fetchone()[0]
+
+def ReplaceSubtitleCues(cursor:psycopg2.extensions.cursor,track_id:int,cues:list[dict[str,Any]]) -> None:
+    """
+    Replaces a track's cues with the given {seq, start_ms, end_ms, text} list, as multi-row
+    inserts (a long stream has thousands of cues; one round trip per row is slow on the database
+    server's disk). Caller is responsible for committing.
+    """
+    cursor.execute('DELETE FROM public.subtitle_cues WHERE track_id = %s',(track_id,))
+    if cues:
+        psycopg2.extras.execute_values(cursor,'INSERT INTO public.subtitle_cues (track_id, seq, start_ms, end_ms, text) VALUES %s',
+                                       [(track_id,c["seq"],c["start_ms"],c["end_ms"],c["text"]) for c in cues],page_size=1000)
+
+def ClassifyLegacyTrack(cursor:psycopg2.extensions.cursor,legacy_track_id:int,native_language:str,native_language_tag:str,ytdlp_version:str|None) -> None:
+    """
+    Settles what a pre-track ('legacy') English track is, once the native fetch knows the video's
+    native language. Native English: the legacy track becomes the native track (any earlier
+    failed native row is removed first, since a video has one native track), keeping its cues
+    and S3 key. Any other language: it's YouTube's machine translation, so it becomes
+    kind 'translated' with source_language set, and the caller stores the native track
+    separately. Caller is responsible for committing.
+    """
+    if native_language == "en":
+        cursor.execute("""DELETE FROM public.subtitle_tracks
+                          WHERE kind = 'native' AND status <> 'ok'
+                            AND video_id = (SELECT video_id FROM public.subtitle_tracks WHERE track_id = %s)""",(legacy_track_id,))
+        cursor.execute("""UPDATE public.subtitle_tracks
+                          SET kind = 'native', language_tag = %s, source_language = 'en', fetched_at = now(), ytdlp_version = %s
+                          WHERE track_id = %s AND kind = 'legacy'""",(native_language_tag,ytdlp_version,legacy_track_id))
+    else:
+        cursor.execute("""UPDATE public.subtitle_tracks
+                          SET kind = 'translated', source_language = %s
+                          WHERE track_id = %s AND kind = 'legacy'""",(native_language,legacy_track_id))
+
+def RecordSubtitleTrackFailure(cursor:psycopg2.extensions.cursor,video_id:str,channel_id:str,give_up_after:int) -> bool:
+    """
+    Records a run that failed to fetch a video's native subtitles (every retry throttled, or an
+    unexpected error) on its native subtitle_tracks row: status 'failed' with fail_count + 1, so
+    the next run retries it. Once give_up_after separate runs have failed, the status becomes
+    'gave_up' and it stops being queued -- some videos get a real, consistent 429 from YouTube's
+    caption endpoint no matter how the request is paced (seen on a YouTube Short). Caller is
+    responsible for committing.
+
+    :param give_up_after: CFG.SUBTITLE_GIVEUP_AFTER_RUNS.
+    :return: True if this call gave up on the video.
+    """
+    query = """
+        INSERT INTO public.subtitle_tracks (video_id, channel_id, kind, status, fail_count, fetched_at)
+        VALUES (%(video_id)s, %(channel_id)s, 'native', CASE WHEN %(give_up_after)s <= 1 THEN 'gave_up' ELSE 'failed' END, 1, now())
+        ON CONFLICT (video_id) WHERE kind = 'native' DO UPDATE
+        SET fail_count = subtitle_tracks.fail_count + 1, fetched_at = now(),
+            status = CASE WHEN subtitle_tracks.fail_count + 1 >= %(give_up_after)s THEN 'gave_up' ELSE 'failed' END
+        WHERE subtitle_tracks.status <> 'ok'
+        RETURNING status
+    """
+    values = {"video_id":video_id,"channel_id":channel_id,"give_up_after":give_up_after}
+    if CFG.DB_VERBOSE == True:
+        LOG.logger.info(query)
+    cursor.execute(query,values)
+    row = cursor.fetchone()
+    return row is not None and row[0] == "gave_up"
+
+def DeleteSubtitleStats(cursor:psycopg2.extensions.cursor,video_id:str,language:str) -> None:
+    """Removes a video's video_subtitle_stats row for one language, e.g. once its stored English
+    turns out to be a translation. Caller is responsible for committing."""
+    cursor.execute('DELETE FROM public.video_subtitle_stats WHERE video_id = %s AND language = %s',(video_id,language))

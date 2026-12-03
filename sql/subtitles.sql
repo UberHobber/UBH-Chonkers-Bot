@@ -2,75 +2,99 @@
 -- do not hand-edit. Change the database, then re-export, or edits are lost on the next export.
 -- See sql/README.md for the order these files must be run in on a fresh database.
 
--- Auto-generated (ASR) caption cues for public videos, one row per cue. Parsed
--- from the WebVTT file yt-dlp writes for a video's automatic_captions -- see
--- YT_API.Get_Subtitles in modules/Classes.py. WebVTT (not YouTube's undocumented
--- json3 format) was chosen specifically for long-term stability -- it's a W3C
--- standard and yt-dlp's most mature extraction path for YouTube captions.
--- Unpartitioned (unlike messages): cue volume per video (a few thousand for a
--- long VOD) is orders of magnitude below chat's 1B+ message scale, so a single
--- indexed table is sufficient -- channel_id is still present so this could be
--- partitioned later without a schema change if that assumption ever proves wrong.
--- Members-only subtitle data mirrors the messages_<talent>_members split (own
--- flat per-talent tables, no channel_id) rather than a channel_directory-style
--- unified table + boolean column, to stay consistent with how messages/emotes
--- already separate members-only data.
+-- One row per (video, caption track): what was fetched and what it is. Replaced the flat
+-- subtitles table on 2026-12-02 (that table is now subtitles_legacy, and subtitles is a view).
+-- kind: 'native' = YouTube's auto-caption track in the language it transcribed the video in
+-- (yt-dlp's '<lang>-orig'; never throttled); 'translated' = YouTube's machine translation of
+-- it (e.g. English from Japanese; source_language says from what); 'legacy' = an English track
+-- fetched before tracks existed, until the native pass classifies it as native or translated.
+-- language is the primary subtag ('en' for en-US), language_tag the full code YouTube gave.
+-- status: 'ok' (cues stored), 'no_captions', 'failed' (the last run was throttled or hit an
+-- error; fail_count counts such runs), 'gave_up' (CFG.SUBTITLE_GIVEUP_AFTER_RUNS failed runs),
+-- 'gone' (private, removed, members-only or age-restricted). Subtitles.py queues a video while
+-- it has no native row or its native row is 'failed' (DB.GetSubtitleQueue). A video whose
+-- captions aren't ready yet after it ends gets no row, so it's simply queued again.
+-- s3_key is the parsed cue JSON on S3 (legacy: subtitles/<id>.json; new tracks:
+-- subtitles/<id>/<kind>.<language>.json). At most one native track per video.
 
--- public.subtitles definition
-
--- idx_subtitles_text_fts and idx_subtitles_text_trgm exist for this table's primary
--- use case: searching cue text for words a specific talent said (filtered by channel_id,
--- which is already indexed for free as the PK's leading column). fts is a GIN index over
--- to_tsvector('simple', text) for exact whole-word/phrase search (query with
--- to_tsvector('simple', text) @@ plainto_tsquery('simple', 'word') -- the query must match
--- the indexed expression exactly to use the index); 'simple' rather than 'english' is
--- deliberate, since stemming would match word forms that weren't actually said. trgm is a
--- GIN pg_trgm index over the raw text for fuzzy/partial search (ILIKE '%word%', or
--- similarity via text % 'word') -- useful since YouTube's ASR frequently mishears names/
--- words. Both are expression/plain-column indexes rather than a stored generated tsvector
--- column -- measured against a live sample, a stored column would have added ~2.9GB of
--- heap bloat across the full table for no query-time benefit over just recomputing
--- to_tsvector(text) at search time. Built CONCURRENTLY against the live table (~5GB then,
--- no separate migration step needed since Get_Subtitles never runs DDL).
---
--- As of 2026-10-25: ~16GB with indexes, 54M cues over ~26k videos, EN and ID only
--- (CFG.SUBTITLE_LANGUAGES = ["en"]; JP/Stars channels have none). About 0.23GB per 1,000
--- subtitled stream hours (16.7GB / ~72k hours).
---
--- ENGLISH BY DESIGN (decided 2026-10-25): every video's subtitles are English, so they can
--- all be searched in English. For a video YouTube transcribed in another language, the 'en'
--- rows are YouTube's machine translation, not what was said: yt-dlp lists the real
--- auto-caption track as '<lang>-orig' (one per video), and 'en' on a Japanese video is
--- lang=ja&tlang=en. A 20-video sample found 9 translated (Indonesian, Japanese, Korean)
--- across the ID and official channels; EN-talent videos were native English, apart from
--- their Japanese-language streams. So language='en' doesn't mean the stream was spoken in
--- English, and names/in-jokes in translated rows can come out mangled -- trigram/fuzzy
--- search copes better than exact FTS there. videos.caption_source_language says which
--- language each video's English came from ('en' = native); filter on it to search only
--- native English. YouTube transcribes each video in ONE language
--- (it doesn't follow switches mid-video); snippet.defaultAudioLanguage doesn't reliably
--- match it, only the -orig track does. Research for a possible separate native-language
--- section later: docs/native_subtitles_plan.md (shelved). Local Whisper transcription was
--- costed and deferred as not viable for now (~309k stream hours, ~7 TB of audio, 3-8 months
--- of GPU time): docs/local_transcription_plan.md.
-
+-- public.subtitle_tracks definition
 
 -- Drop table
 
--- DROP TABLE public.subtitles;
+-- DROP TABLE public.subtitle_tracks;
 
-CREATE TABLE public.subtitles (
-	channel_id text NOT NULL,
+CREATE TABLE public.subtitle_tracks (
+	track_id int4 GENERATED ALWAYS AS IDENTITY NOT NULL,
 	video_id text NOT NULL,
-	language text DEFAULT 'en'::text NOT NULL,
-	seq int4 NOT NULL,
-	start_ms int8 NOT NULL,
-	end_ms int8 NOT NULL,
-	text text NOT NULL,
-	CONSTRAINT pk_subtitles PRIMARY KEY (channel_id, video_id, language, seq),
-	CONSTRAINT subtitles_channel_directory_fk FOREIGN KEY (channel_id) REFERENCES public.channel_directory(user_id),
-	CONSTRAINT subtitles_video_id_fk FOREIGN KEY (video_id) REFERENCES public.videos(id)
+	channel_id text NOT NULL,
+	kind text NOT NULL,
+	language text NULL,
+	language_tag text NULL,
+	source_language text NULL,
+	status text NOT NULL,
+	fail_count int4 DEFAULT 0 NOT NULL,
+	cue_count int4 DEFAULT 0 NOT NULL,
+	fetched_at timestamptz NULL,
+	ytdlp_version text NULL,
+	s3_key text NULL,
+	CONSTRAINT pk_subtitle_tracks PRIMARY KEY (track_id),
+	CONSTRAINT subtitle_tracks_video_kind_language_key UNIQUE NULLS NOT DISTINCT (video_id, kind, language),
+	CONSTRAINT subtitle_tracks_channel_directory_fk FOREIGN KEY (channel_id) REFERENCES public.channel_directory(user_id),
+	CONSTRAINT subtitle_tracks_video_id_fk FOREIGN KEY (video_id) REFERENCES public.videos(id),
+	CONSTRAINT subtitle_tracks_kind_check CHECK ((kind = ANY (ARRAY['native'::text, 'translated'::text, 'legacy'::text]))),
+	CONSTRAINT subtitle_tracks_language_check CHECK (((status <> 'ok'::text) OR (language IS NOT NULL))),
+	CONSTRAINT subtitle_tracks_status_check CHECK ((status = ANY (ARRAY['ok'::text, 'no_captions'::text, 'failed'::text, 'gave_up'::text, 'gone'::text])))
 );
-CREATE INDEX idx_subtitles_text_fts ON public.subtitles USING gin (to_tsvector('simple'::regconfig, text));
-CREATE INDEX idx_subtitles_text_trgm ON public.subtitles USING gin (text gin_trgm_ops);
-CREATE INDEX idx_subtitles_video_id ON public.subtitles USING btree (video_id);
+CREATE INDEX idx_subtitle_tracks_channel ON public.subtitle_tracks USING btree (channel_id, kind, language);
+CREATE UNIQUE INDEX idx_subtitle_tracks_one_native ON public.subtitle_tracks USING btree (video_id) WHERE (kind = 'native'::text);
+
+
+-- Caption cues, one row per cue of a subtitle_tracks row, in seq order. Primary key only:
+-- the old table's FTS index was dropped (10 scans ever, useless for Japanese), and the
+-- trigram index (the only search that works for Japanese, min. 3-character queries) is built
+-- once, CONCURRENTLY, after the native backfill -- maintaining GIN indexes row by row through
+-- a long backfill is the most expensive write path on the database server's disk. Measured
+-- 2026-12-02: about 0.09 GB per 1,000 hours of video with the key only, similar for Japanese
+-- and English; the trigram index adds 0.05 (en) to 0.08 (ja). Don't aggregate this table on
+-- the server: statistics come from the per-track rollups, and recomputes run on the PC from S3.
+
+-- public.subtitle_cues definition
+
+-- Drop table
+
+-- DROP TABLE public.subtitle_cues;
+
+CREATE TABLE public.subtitle_cues (
+	track_id int4 NOT NULL,
+	seq int4 NOT NULL,
+	start_ms int4 NOT NULL,
+	end_ms int4 NOT NULL,
+	text text NOT NULL,
+	CONSTRAINT pk_subtitle_cues PRIMARY KEY (track_id, seq),
+	CONSTRAINT subtitle_cues_track_id_fk FOREIGN KEY (track_id) REFERENCES public.subtitle_tracks(track_id) ON DELETE CASCADE
+);
+
+
+-- public.subtitles definition
+
+-- Compatibility view: the old subtitles columns (channel_id, video_id, language, seq,
+-- start_ms, end_ms, text) plus kind and source_language, over every track with status 'ok'.
+-- Old queries keep working, but a video can now have several tracks (e.g. native Japanese and
+-- translated English), so filter on language and kind: kind = 'native' is what was actually
+-- said. Read-only; the fetch code writes subtitle_tracks and subtitle_cues. The members-only
+-- subtitles_<talent>_members tables are separate and unchanged.
+
+
+CREATE OR REPLACE VIEW public.subtitles AS
+SELECT t.channel_id,
+    t.video_id,
+    t.language,
+    c.seq,
+    (c.start_ms)::bigint AS start_ms,
+    (c.end_ms)::bigint AS end_ms,
+    c.text,
+    t.kind,
+    t.source_language
+   FROM (subtitle_cues c
+     JOIN subtitle_tracks t ON ((t.track_id = c.track_id)))
+  WHERE (t.status = 'ok'::text);
