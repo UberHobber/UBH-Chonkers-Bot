@@ -813,6 +813,7 @@ _CORE_SQL_FILES = [
     # Anchored on the subtitles view, not subtitle_tracks: a database still on the old flat
     # subtitles table must not run this file (its CREATE VIEW subtitles would fail at startup).
     ("subtitles","subtitles"),
+    ("subtitle_stats","subtitle_track_stats"),
     ("video_subtitle_stats","video_subtitle_stats"),
     ("user_channel_activity_stats","user_channel_activity"),
     ("video_message_stats","video_message_stats"),
@@ -1064,3 +1065,21 @@ def DeleteSubtitleStats(cursor:psycopg2.extensions.cursor,video_id:str,language:
     """Removes a video's video_subtitle_stats row for one language, e.g. once its stored English
     turns out to be a translation. Caller is responsible for committing."""
     cursor.execute('DELETE FROM public.video_subtitle_stats WHERE video_id = %s AND language = %s',(video_id,language))
+
+_TRACK_STATS_COLUMNS = ["track_id","stats_method","cue_count","speech_ms","duration_s","speech_coverage_pct",
+                        "tokens","chars","oov_pct","tokens_per_speech_min"]
+
+def UpsertTrackStats(cursor:psycopg2.extensions.cursor,rows:list[dict[str,Any]]) -> None:
+    """
+    Writes subtitle_track_stats rows (modules/SubtitleText.analyze output plus track_id), replacing
+    any existing row for the same track. One statement for the whole list, so the backfill can send
+    them in batches. Caller is responsible for committing.
+    """
+    if not rows:
+        return
+    columns = ", ".join(_TRACK_STATS_COLUMNS)
+    updates = ", ".join(f"{c} = EXCLUDED.{c}" for c in _TRACK_STATS_COLUMNS[1:])
+    psycopg2.extras.execute_values(cursor,
+        f"INSERT INTO public.subtitle_track_stats ({columns}) VALUES %s "
+        f"ON CONFLICT (track_id) DO UPDATE SET {updates}, computed_at = now()",
+        [tuple(row[c] for c in _TRACK_STATS_COLUMNS) for row in rows],page_size=500)
