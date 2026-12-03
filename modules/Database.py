@@ -814,6 +814,7 @@ _CORE_SQL_FILES = [
     # subtitles table must not run this file (its CREATE VIEW subtitles would fail at startup).
     ("subtitles","subtitles"),
     ("subtitle_stats","subtitle_track_stats"),
+    ("subtitle_glossary","subtitle_glossary"),
     ("video_subtitle_stats","video_subtitle_stats"),
     ("user_channel_activity_stats","user_channel_activity"),
     ("video_message_stats","video_message_stats"),
@@ -971,7 +972,7 @@ def GetSubtitleQueue(cursor:psycopg2.extensions.cursor,channel_ids:list[str]) ->
     columns = [d[0] for d in cursor.description]
     return [dict(zip(columns,row)) for row in cursor.fetchall()]
 
-def UpsertNativeTrack(cursor:psycopg2.extensions.cursor,video_id:str,channel_id:str,status:str,language:str|None=None,language_tag:str|None=None,cue_count:int=0,s3_key:str|None=None,ytdlp_version:str|None=None) -> int:
+def UpsertNativeTrack(cursor:psycopg2.extensions.cursor,video_id:str,channel_id:str,status:str,language:str|None=None,language_tag:str|None=None,cue_count:int=0,s3_key:str|None=None,ytdlp_version:str|None=None,glossary_hash:str|None=None,corrected_cues:int|None=None) -> int:
     """
     Creates or updates a video's native subtitle_tracks row and returns its track_id. Used for a
     fresh fetch ('ok', with the track's language) and for the end states 'no_captions' and
@@ -980,21 +981,26 @@ def UpsertNativeTrack(cursor:psycopg2.extensions.cursor,video_id:str,channel_id:
     :param status: 'ok', 'no_captions' or 'gone' (failures go through RecordSubtitleTrackFailure).
     :param language: Primary language subtag ('en' for en-US); required for 'ok'.
     :param language_tag: The full code YouTube gave, without '-orig'.
+    :param cue_count: Cues in the raw S3 JSON (the stored rows can be fewer: drop corrections).
+    :param glossary_hash: The glossary the stored cue text was corrected with (None = raw text).
+    :param corrected_cues: Stored cues that differ from the raw ones (changed or dropped).
     :return: track_id of the native row.
     """
     query = """
         INSERT INTO public.subtitle_tracks (video_id, channel_id, kind, language, language_tag, source_language,
-                                            status, cue_count, fetched_at, ytdlp_version, s3_key)
+                                            status, cue_count, fetched_at, ytdlp_version, s3_key, glossary_hash, corrected_cues)
         VALUES (%(video_id)s, %(channel_id)s, 'native', %(language)s, %(language_tag)s, %(language)s,
-                %(status)s, %(cue_count)s, now(), %(ytdlp_version)s, %(s3_key)s)
+                %(status)s, %(cue_count)s, now(), %(ytdlp_version)s, %(s3_key)s, %(glossary_hash)s, %(corrected_cues)s)
         ON CONFLICT (video_id) WHERE kind = 'native' DO UPDATE
         SET language = EXCLUDED.language, language_tag = EXCLUDED.language_tag, source_language = EXCLUDED.source_language,
             status = EXCLUDED.status, cue_count = EXCLUDED.cue_count, fetched_at = EXCLUDED.fetched_at,
-            ytdlp_version = EXCLUDED.ytdlp_version, s3_key = EXCLUDED.s3_key
+            ytdlp_version = EXCLUDED.ytdlp_version, s3_key = EXCLUDED.s3_key, glossary_hash = EXCLUDED.glossary_hash,
+            corrected_cues = EXCLUDED.corrected_cues
         RETURNING track_id
     """
     values = {"video_id":video_id,"channel_id":channel_id,"language":language,"language_tag":language_tag,
-              "status":status,"cue_count":cue_count,"ytdlp_version":ytdlp_version,"s3_key":s3_key}
+              "status":status,"cue_count":cue_count,"ytdlp_version":ytdlp_version,"s3_key":s3_key,
+              "glossary_hash":glossary_hash,"corrected_cues":corrected_cues}
     if CFG.DB_VERBOSE == True:
         LOG.logger.info(query)
         LOG.logger.info(values)
@@ -1067,11 +1073,12 @@ def DeleteSubtitleStats(cursor:psycopg2.extensions.cursor,video_id:str,language:
     cursor.execute('DELETE FROM public.video_subtitle_stats WHERE video_id = %s AND language = %s',(video_id,language))
 
 _TRACK_STATS_COLUMNS = ["track_id","stats_method","cue_count","speech_ms","duration_s","speech_coverage_pct",
-                        "tokens","chars","oov_pct","tokens_per_speech_min"]
+                        "tokens","chars","oov_pct","tokens_per_speech_min","glossary_hash"]
 
 def UpsertTrackStats(cursor:psycopg2.extensions.cursor,rows:list[dict[str,Any]]) -> None:
     """
-    Writes subtitle_track_stats rows (modules/SubtitleText.analyze output plus track_id), replacing
+    Writes subtitle_track_stats rows (modules/SubtitleText.analyze output plus track_id and
+    glossary_hash, the glossary the counts were made with, or None), replacing
     any existing row for the same track. One statement for the whole list, so the backfill can send
     them in batches. Caller is responsible for committing.
     """
@@ -1083,3 +1090,33 @@ def UpsertTrackStats(cursor:psycopg2.extensions.cursor,rows:list[dict[str,Any]])
         f"INSERT INTO public.subtitle_track_stats ({columns}) VALUES %s "
         f"ON CONFLICT (track_id) DO UPDATE SET {updates}, computed_at = now()",
         [tuple(row[c] for c in _TRACK_STATS_COLUMNS) for row in rows],page_size=500)
+
+def GetTrackCues(cursor:psycopg2.extensions.cursor,track_id:int) -> dict[int,tuple[int,int,str]]:
+    """A track's stored cues as {seq: (start_ms, end_ms, text)} (a primary-key range read)."""
+    cursor.execute('SELECT seq, start_ms, end_ms, text FROM public.subtitle_cues WHERE track_id = %s',(track_id,))
+    return {seq:(start_ms,end_ms,text) for seq,start_ms,end_ms,text in cursor.fetchall()}
+
+def SyncTrackCues(cursor:psycopg2.extensions.cursor,track_id:int,stored:dict[int,tuple[int,int,str]],cues:list[dict[str,Any]]) -> int:
+    """
+    Brings a track's stored cues in line with the given {seq, start_ms, end_ms, text} list by
+    touching only the rows that differ (updated, deleted or inserted), so re-applying corrections
+    writes little on the database server's disk. Caller is responsible for committing.
+
+    :param stored: The track's current rows, from GetTrackCues.
+    :return: Rows written.
+    """
+    wanted = {c["seq"]:(c["start_ms"],c["end_ms"],c["text"]) for c in cues}
+    changed = [(track_id,seq) + row for seq,row in wanted.items() if seq in stored and stored[seq] != row]
+    added = [(track_id,seq) + row for seq,row in wanted.items() if seq not in stored]
+    removed = [seq for seq in stored if seq not in wanted]
+    if removed:
+        cursor.execute('DELETE FROM public.subtitle_cues WHERE track_id = %s AND seq = ANY(%s)',(track_id,removed))
+    if changed:
+        psycopg2.extras.execute_values(cursor,
+            'UPDATE public.subtitle_cues c SET start_ms = v.start_ms, end_ms = v.end_ms, text = v.text '
+            'FROM (VALUES %s) AS v(track_id, seq, start_ms, end_ms, text) WHERE c.track_id = v.track_id AND c.seq = v.seq',
+            changed,page_size=1000)
+    if added:
+        psycopg2.extras.execute_values(cursor,'INSERT INTO public.subtitle_cues (track_id, seq, start_ms, end_ms, text) VALUES %s',
+                                       added,page_size=1000)
+    return len(changed) + len(added) + len(removed)

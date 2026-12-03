@@ -14,6 +14,8 @@
 -- Wrong-language track: oov_pct > 3x its language's median_oov_pct with 10+ minutes of speech
 -- (e.g. a stream YouTube transcribed as Japanese that isn't). Tiny tracks give silly rates (a
 -- few words in seconds of speech): filter on speech_ms (e.g. 5+ minutes) before averaging.
+-- glossary_hash: the glossary whose corrections and tokenizer dictionary the counts used
+-- (NULL = none); build_subtitle_stats.py recomputes rows made with another one.
 
 -- public.subtitle_track_stats definition
 
@@ -33,6 +35,7 @@ CREATE TABLE public.subtitle_track_stats (
 	oov_pct numeric(6,2) NULL,
 	tokens_per_speech_min numeric(8,2) NULL,
 	computed_at timestamptz DEFAULT now() NOT NULL,
+	glossary_hash text NULL,
 	CONSTRAINT pk_subtitle_track_stats PRIMARY KEY (track_id),
 	CONSTRAINT subtitle_track_stats_track_id_fk FOREIGN KEY (track_id) REFERENCES public.subtitle_tracks(track_id) ON DELETE CASCADE
 );
@@ -63,8 +66,8 @@ CREATE TABLE public.subtitle_language_baseline (
 -- transaction by build_subtitle_stats.py from its local cache of per-track term counts, not
 -- maintained at ingest (that would be ~1-2k upserts per video on the database disk), so it's as
 -- fresh as its last rebuild. Terms (modules/SubtitleText.py): Japanese content words in
--- dictionary form (MeCab/unidic: nouns, verbs, adjectives; names are often split until the
--- glossary's user dictionary exists); other languages lowercased words, minus en/id stopwords.
+-- dictionary form (MeCab/unidic: nouns, verbs, adjectives; the glossary's dictionary terms,
+-- e.g. talent names, counted whole); other languages lowercased words, minus en/id stopwords.
 -- videos = how many native tracks used the term that year. Read by channel_id (the key's
 -- leading column), never aggregated across the whole table in a dashboard.
 
