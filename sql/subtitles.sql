@@ -16,6 +16,11 @@
 -- captions aren't ready yet after it ends gets no row, so it's simply queued again.
 -- s3_key is the parsed cue JSON on S3 (legacy: subtitles/<id>.json; new tracks:
 -- subtitles/<id>/<kind>.<language>.json). At most one native track per video.
+-- cue_count counts the cues in that JSON; the stored rows can be fewer (drop corrections).
+-- glossary_hash: the subtitle glossary the stored cue text was corrected with (see
+-- subtitle_glossary; NULL = raw YouTube text, as stored before Phase 4b). corrected_cues: how
+-- many stored cues differ from the raw JSON (changed or dropped). subtitle_glossary.py apply
+-- re-derives tracks whose hash differs from the current glossary's.
 
 -- public.subtitle_tracks definition
 
@@ -37,6 +42,8 @@ CREATE TABLE public.subtitle_tracks (
 	fetched_at timestamptz NULL,
 	ytdlp_version text NULL,
 	s3_key text NULL,
+	glossary_hash text NULL,
+	corrected_cues int4 NULL,
 	CONSTRAINT pk_subtitle_tracks PRIMARY KEY (track_id),
 	CONSTRAINT subtitle_tracks_video_kind_language_key UNIQUE NULLS NOT DISTINCT (video_id, kind, language),
 	CONSTRAINT subtitle_tracks_channel_directory_fk FOREIGN KEY (channel_id) REFERENCES public.channel_directory(user_id),

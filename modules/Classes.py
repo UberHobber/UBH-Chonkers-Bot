@@ -52,6 +52,7 @@ import modules.Settings as CFG
 import modules.Database as DB
 import modules.Status as ST
 import modules.AudienceDeltas as AD
+import modules.SubtitleGlossary as SG
 
 @contextmanager
 def Stage_Bar(desc:str,position:int):
@@ -727,20 +728,25 @@ def _is_not_yet(exc:Exception) -> bool:
     return any(sig in msg for sig in _NOT_YET_SIGNATURES)
 
 _track_stats_warned = False
+# The subtitle glossary, re-read only when it changes (see modules/SubtitleGlossary.py).
+_glossary_cache = SG.GlossaryCache(LOG.logger)
 
-def _record_track_stats(cursor,track_id:int,video_id:str,language:str,cues:list[dict[str,Any]]) -> None:
+def _record_track_stats(cursor,track_id:int,video_id:str,channel_id:str,language:str,cues:list[dict[str,Any]],glossary:'SG.Glossary|None') -> None:
     """
     Writes a new track's subtitle_track_stats row from the cues already in memory (see
-    modules/SubtitleText.py). Never fails the fetch: if the stats can't be computed (e.g. a
-    tokenizer that isn't installed yet), the row is left for build_subtitle_stats.py to fill in.
-    Runs in a savepoint, so a failed insert doesn't abort the caller's transaction.
+    modules/SubtitleText.py), tokenized with the glossary's dictionary. Never fails the fetch: if
+    the stats can't be computed (e.g. a tokenizer that isn't installed yet), the row is left for
+    build_subtitle_stats.py to fill in. Runs in a savepoint, so a failed insert doesn't abort the
+    caller's transaction.
     """
     global _track_stats_warned
     try:
         import modules.SubtitleText as ST_TEXT
         cursor.execute("SELECT coalesce(duration, content_duration) FROM public.videos WHERE id = %s",(video_id,))
         row = cursor.fetchone()
-        stats,_ = ST_TEXT.analyze(cues,language,row[0] if row else None)
+        dictionary = glossary.dictionary(channel_id,language) if glossary is not None else None
+        stats,_ = ST_TEXT.analyze(cues,language,row[0] if row else None,dictionary)
+        stats["glossary_hash"] = glossary.hash if glossary is not None else None
     except Exception as e:
         if not _track_stats_warned:
             LOG.logger.warning(f"Subtitle stats skipped ({type(e).__name__}: {e}); build_subtitle_stats.py will fill them in. Not repeated this run.")
@@ -1382,7 +1388,9 @@ class YT_API:
         subtitle_tracks row with its subtitle_cues, in one transaction. The parsed cues go to S3 as
         subtitles/{id}/native.{lang}.json and the original caption file as
         subtitles/{id}/native.{lang}.vtt.gz, so tracks can be re-parsed later without
-        re-downloading. Sets videos.caption_source_language.
+        re-downloading. Sets videos.caption_source_language. The stored cues are corrected with
+        the subtitle glossary (modules/SubtitleGlossary.py; the S3 JSON stays raw) and the track
+        is stamped with its glossary_hash; if the glossary can't be read, text is stored raw.
 
         If the video has a pre-track English track (legacy_track_id), the same request classifies
         it: native English makes it the native track with nothing downloaded; any other language
@@ -1504,6 +1512,7 @@ class YT_API:
             _db.database.commit()
             return "no_captions"
 
+        raw_cue_count = len(cues)
         # S3 first: a failed upload leaves no track row, so the video is simply retried.
         object_name = f"{video_id}/native.{language}"
         json_temp = f"{temp_dir}/{video_id}_TEMP.json"
@@ -1517,14 +1526,20 @@ class YT_API:
             if _check_and_upload_file(bucket,temp_path,object_name,extension,CFG.SUBTITLE_TAG) == "ERROR":
                 raise RuntimeError(f"{video_id}: Uploading subtitles/{object_name}.{extension} failed")
 
+        # The database gets the text corrected with the current glossary; S3 keeps it raw.
+        glossary = _glossary_cache.get(_db.cursor)
+        corrected_cues = None
+        if glossary is not None:
+            cues,_,corrected_cues = glossary.correct(cues,channel_id,language)
         if legacy_track_id is not None:
             DB.ClassifyLegacyTrack(_db.cursor,legacy_track_id,language,language_tag,ytdlp_version)
             DB.DeleteSubtitleStats(_db.cursor,video_id,"en")
-        track_id = DB.UpsertNativeTrack(_db.cursor,video_id,channel_id,"ok",language,language_tag,len(cues),
-                                        f"{CFG.SUBTITLE_TAG}/{object_name}.json",ytdlp_version)
+        track_id = DB.UpsertNativeTrack(_db.cursor,video_id,channel_id,"ok",language,language_tag,raw_cue_count,
+                                        f"{CFG.SUBTITLE_TAG}/{object_name}.json",ytdlp_version,
+                                        glossary.hash if glossary is not None else None,corrected_cues)
         DB.ReplaceSubtitleCues(_db.cursor,track_id,cues)
         DB.UpdateEntry(_db.cursor,"videos","caption_source_language",language,"id",video_id)
-        _record_track_stats(_db.cursor,track_id,video_id,language,cues)
+        _record_track_stats(_db.cursor,track_id,video_id,channel_id,language,cues,glossary)
         if language in ("en","id"):
             total_words = sum(len(cue["text"].split()) for cue in cues)
             speech_duration_ms = sum(cue["end_ms"] - cue["start_ms"] for cue in cues)

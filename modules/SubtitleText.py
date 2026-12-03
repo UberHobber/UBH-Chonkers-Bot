@@ -15,17 +15,24 @@ dictionary.
 - ja: fugashi + unidic-lite (MeCab). Tokens are every word except punctuation, symbols and
   whitespace; terms are content words (nouns, verbs, adjectives, na-adjectives; not numbers or
   auxiliaries) in dictionary form, so 言った and 言う count as one term. OOV = the share of tokens
-  the dictionary doesn't know. Names (ぺこら, ホロライブ) are often split until a user dictionary
-  from the glossary exists, so name terms are undercounted for now.
+  the dictionary doesn't know.
 - everything else: a Unicode word regex (letters, with inner apostrophes). Terms are lowercased
   words of 2+ letters, minus a stopword list for en and id. OOV (en, id only) = the share of words
   wordfreq doesn't list.
+
+The glossary's dictionary terms (modules/SubtitleGlossary.py, Glossary.dictionary) fill the
+tokenizers' gaps. unidic splits names (ぺこら -> ぺ|こら, ホロライブ -> ホロ|ライブ, and ころね
+even across its edge: ころ|ねと), and MeCab user dictionaries need a compile tool the wheels don't
+ship, so for 'ja' terms of 3+ characters are cut out of the text before tagging and counted as one
+known noun each; shorter ones are joined when the tagger splits them on their edges. Elsewhere a
+dictionary term counts as a known word for the OOV rate.
 
 Bump STATS_METHOD whenever a change here changes the numbers, so build_subtitle_stats.py knows
 which rows to recompute.
 """
 
-STATS_METHOD = 1
+STATS_METHOD = 2
+_MAX_JOIN = 4
 
 _TAG = re.compile(r"\[[^\]]*\]")
 _WORD = re.compile(r"[^\W\d_]+(?:['’][^\W\d_]+)*")
@@ -82,30 +89,68 @@ def speech_ms(cues:list[dict[str,Any]]) -> int:
         end = end_ms
     return total
 
-def analyze(cues:list[dict[str,Any]],language:str,duration_s:float|None) -> tuple[dict[str,Any],Counter]:
+def _segments(text:str,presegment:'re.Pattern|None'):
+    """Splits text into (piece, is_dictionary_term) around the dictionary terms the regex finds."""
+    if presegment is None:
+        yield text,False
+        return
+    last = 0
+    for m in presegment.finditer(text):
+        if m.start() > last:
+            yield text[last:m.start()],False
+        yield m.group(0),True
+        last = m.end()
+    if last < len(text):
+        yield text[last:],False
+
+def _ja_words(tagger,text:str,dictionary:frozenset[str]):
+    """Tagger output as (surface, pos1, pos2, base, is_unk), with runs of up to _MAX_JOIN tokens
+    whose text is a dictionary term joined into one known noun."""
+    words = list(tagger(text))
+    i = 0
+    while i < len(words):
+        span = min(len(words),i + _MAX_JOIN) if dictionary else i
+        for j in range(span,i,-1):
+            joined = "".join(w.surface for w in words[i:j])
+            if joined in dictionary:
+                yield joined,"名詞","固有名詞",joined,False
+                i = j
+                break
+        else:
+            w = words[i]
+            yield w.surface,w.feature.pos1,w.feature.pos2,w.feature.orthBase or w.surface,bool(w.is_unk)
+            i += 1
+
+def analyze(cues:list[dict[str,Any]],language:str,duration_s:float|None,dictionary:'tuple[frozenset[str],re.Pattern|None]|None'=None) -> tuple[dict[str,Any],Counter]:
     """
     Statistics and term counts for one track.
 
-    :param cues: The track's {start_ms, end_ms, text} cues.
+    :param cues: The track's {start_ms, end_ms, text} cues (corrected text, if there's a glossary).
     :param language: subtitle_tracks.language (primary subtag).
     :param duration_s: The video's length in seconds, if known (for the coverage %).
-    :return: (a subtitle_track_stats row without track_id, Counter of term -> uses).
+    :param dictionary: Glossary.dictionary(channel_id, language) for this track, if any.
+    :return: (a subtitle_track_stats row without track_id or glossary_hash, Counter of term -> uses).
     """
     tokens = chars = unknown = 0
     terms:Counter = Counter()
+    dict_terms,presegment = dictionary if dictionary is not None else (frozenset(),None)
     if language == "ja":
         tagger = _ja_tagger()
         for cue in cues:
             text = clean(cue["text"])
             chars += len(_CHAR.findall(text))
-            for word in tagger(text):
-                pos1 = word.feature.pos1
-                if pos1 in _JA_SKIP_POS:
+            for piece,is_term in _segments(text,presegment):
+                if is_term:
+                    tokens += 1
+                    terms[piece] += 1
                     continue
-                tokens += 1
-                unknown += word.is_unk
-                if pos1 in _JA_TERM_POS and word.feature.pos2 not in _JA_NON_TERM_POS2:
-                    terms[word.feature.orthBase or word.surface] += 1
+                for surface,pos1,pos2,base,is_unk in _ja_words(tagger,piece,dict_terms):
+                    if pos1 in _JA_SKIP_POS:
+                        continue
+                    tokens += 1
+                    unknown += is_unk
+                    if pos1 in _JA_TERM_POS and pos2 not in _JA_NON_TERM_POS2:
+                        terms[base] += 1
     else:
         known = _wordlist(language) if language in _OOV_LANGUAGES else None
         stopwords = _STOPWORDS.get(language,set())
@@ -115,7 +160,7 @@ def analyze(cues:list[dict[str,Any]],language:str,duration_s:float|None) -> tupl
             for word in _WORD.findall(text):
                 lower = word.lower().replace("’","'")
                 tokens += 1
-                if known is not None and lower not in known:
+                if known is not None and lower not in known and lower not in dict_terms:
                     unknown += 1
                 if len(lower) >= 2 and lower not in stopwords:
                     terms[lower] += 1
