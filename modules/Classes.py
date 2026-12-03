@@ -1440,14 +1440,18 @@ class YT_API:
                     rate_limiter.wait()
                 try:
                     sub_bar.set_description_str("Subtitles: reading video")
-                    ydl = yt_dlp.YoutubeDL(ydl_opts) #type:ignore
-                    info = ydl.extract_info(url,download=False) or {}
-                    key = _pick_native_track(info)
-                    # A legacy track that's native English is reused as it is, so it needs no download.
-                    if key is not None and not (legacy_track_id is not None and _track_language(key)[0] == "en"):
-                        sub_bar.set_description_str(f"Subtitles: downloading {key}")
-                        ydl.process_ie_result(info,download=True)
-                        downloaded = True
+                    # Closed on every path (success, retry, error): with impersonate, an unclosed
+                    # YoutubeDL keeps its curl_cffi request handler, a thread and its session alive,
+                    # so a long pass leaked a thread and a few MB per video.
+                    with yt_dlp.YoutubeDL(ydl_opts) as ydl: #type:ignore
+                        info = ydl.extract_info(url,download=False) or {}
+                        key = _pick_native_track(info)
+                        # A legacy track that's native English (en, en-US...) is reused as it is,
+                        # so it needs no download.
+                        if key is not None and not (legacy_track_id is not None and _track_language(key)[1] == "en"):
+                            sub_bar.set_description_str(f"Subtitles: downloading {key}")
+                            ydl.process_ie_result(info,download=True)
+                            downloaded = True
                     if rate_limiter is not None and attempt == 1:
                         rate_limiter.report_success()
                     break
