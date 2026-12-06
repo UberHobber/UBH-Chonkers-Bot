@@ -605,19 +605,40 @@ class SubtitleThrottled(Exception):
     throttling/blocking this IP, after exhausting CFG.SUBTITLE_MAX_ATTEMPTS retries."""
     pass
 
-_THROTTLE_SIGNATURES = (r"\b429\b","too many requests","sign in to confirm you're not a bot")
+class SubtitleBlocked(SubtitleThrottled):
+    """Raised on YouTube's bot check ("Sign in to confirm you're not a bot"). Unlike a 429 it
+    blocks this IP for every video, so it isn't retried per video: the pass pauses instead (see
+    Subtitles.py), and the video isn't charged a failed run."""
+    pass
+
+def _error_text(exc:Exception|str) -> str:
+    """An error message lowercased, with curly apostrophes made straight: YouTube's messages use
+    U+2019 ("you’re"), and signatures are written with a plain '."""
+    return str(exc).lower().replace("’","'").replace("‘","'")
+
+# YouTube's bot check, in the wordings seen so far: "Sign in to confirm you’re not a bot. This
+# helps protect our community..." and "Sign in to confirm you’re human. This helps protect our
+# community from bots." Deliberately not just "sign in to confirm": that also matches the
+# age-restriction error ("Sign in to confirm your age"), which is permanent for one video (see
+# _is_age_restricted), not an IP-wide block.
+_BOT_CHECK_SIGNATURES = ("confirm you're not a bot","confirm you're human","protect our community from bots")
+
+def is_bot_check(exc:Exception|str) -> bool:
+    """YouTube's bot check: an IP-wide block, not a problem with one video. Also used by Main.py,
+    where chat_downloader reports it as LoginRequired."""
+    msg = _error_text(exc)
+    return any(sig in msg for sig in _BOT_CHECK_SIGNATURES)
+
+# "429" is matched as a whole number, not a bare substring: yt-dlp's error text can embed
+# unrelated numbers (URLs, itags, byte offsets) that happen to contain "429".
+_THROTTLE_SIGNATURES = (r"\b429\b","too many requests")
 
 def _is_throttled(exc:Exception) -> bool:
-    """Best-effort classification of a yt-dlp DownloadError as YouTube throttling/bot-detection
+    """Best-effort classification of a yt-dlp DownloadError as YouTube throttling (HTTP 429)
     rather than an unrelated failure (no captions, video unavailable, etc.) -- yt-dlp doesn't
     expose a distinct exception type for this, so this matches on known message signatures.
-    Deliberately the full "sign in to confirm you're not a bot" phrase, not just "sign in to
-    confirm" -- that shorter form also matches yt-dlp's age-restriction error ("Sign in to
-    confirm your age"), which is a permanent, never-retryable failure for this video (see
-    _is_age_restricted), not a transient throttle worth backing off and retrying. "429" is
-    matched as a whole number (\\b429\\b), not a bare substring -- yt-dlp's error text can embed
-    unrelated numbers (URLs, itags, byte offsets) that happen to contain "429"."""
-    msg = str(exc).lower()
+    The bot check is separate (is_bot_check)."""
+    msg = _error_text(exc)
     return any(re.search(sig,msg) if sig.startswith(r"\b") else sig in msg for sig in _THROTTLE_SIGNATURES)
 
 _AGE_RESTRICTED_SIGNATURES = ("confirm your age","age-restricted","age restricted")
@@ -625,7 +646,7 @@ _AGE_RESTRICTED_SIGNATURES = ("confirm your age","age-restricted","age restricte
 def _is_age_restricted(exc:Exception) -> bool:
     """Detects yt-dlp's age-restriction error (no authenticated cookies available to bypass
     it). Permanent for this video -- never worth retrying or waiting on, unlike a throttle."""
-    msg = str(exc).lower()
+    msg = _error_text(exc)
     return any(sig in msg for sig in _AGE_RESTRICTED_SIGNATURES)
 
 class _YtdlpSilentLogger:
@@ -1415,6 +1436,8 @@ class YT_API:
         :return: "fetched", "classified" (legacy track was native English), "translated" (legacy
             track relabelled and the native track stored), "no_captions", "gone" (unavailable,
             private, removed or age-restricted) or "deferred" (nothing stored, retried next run).
+        :raises SubtitleBlocked: YouTube's bot check (is_bot_check), raised on the first attempt:
+            it blocks every video, so the caller pauses instead of recording a failure.
         :raises SubtitleThrottled: every attempt was throttled. Any other failure propagates too;
             the caller records both with DB.RecordSubtitleTrackFailure.
         """
@@ -1464,6 +1487,10 @@ class YT_API:
                         rate_limiter.report_success()
                     break
                 except DownloadError as e:
+                    if is_bot_check(e):
+                        if rate_limiter is not None:
+                            rate_limiter.report_throttled()
+                        raise SubtitleBlocked(f"{video_id}: YouTube bot check: {e}")
                     if _is_throttled(e):
                         if rate_limiter is not None:
                             rate_limiter.report_throttled()
