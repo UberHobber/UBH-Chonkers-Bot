@@ -1,5 +1,5 @@
 # Native Stuff
-import os,sys,shutil
+import os,sys,shutil,time
 from datetime import datetime,timedelta,timezone
 
 sys.path.append(os.getcwd())
@@ -87,8 +87,9 @@ def run(db:DB.PostgresClass, s3:C.H3Client, yt:C.YT_API, channel_names:list[str]
     breaker = C.SubtitleCircuitBreaker(CFG.SUBTITLE_CIRCUIT_BREAKER_THRESHOLD)
     worker_db = DB.PostgresClass()
     buckets:dict[str,C.H3Bucket|None] = {}
-    tally = {"fetched":0,"classified":0,"translated":0,"no_captions":0,"gone":0,"deferred":0,"failed":0,"gave_up":0,"skipped":0}
+    tally = {"fetched":0,"classified":0,"translated":0,"no_captions":0,"gone":0,"deferred":0,"failed":0,"gave_up":0,"skipped":0,"bot_checks":0}
     BAR_POSITION = 1
+    block_pause = CFG.SUBTITLE_BLOCK_PAUSE_MINUTES
 
     def bucket_for(channel_id:str) -> C.H3Bucket|None:
         if channel_id not in buckets:
@@ -100,12 +101,14 @@ def run(db:DB.PostgresClass, s3:C.H3Client, yt:C.YT_API, channel_names:list[str]
                 buckets[channel_id] = None
         return buckets[channel_id]
 
-    def process_subtitle(video:dict) -> None:
+    def process_subtitle(video:dict) -> bool:
+        """Fetches one video. False = YouTube's bot check blocked it: nothing was recorded, and
+        the caller pauses and tries the same video again."""
         video_id,channel_id = video["id"],video["channel_id"]
         bucket = bucket_for(channel_id)
         if bucket is None:
             tally["skipped"] += 1
-            return
+            return True
         ST.set_task(BAR_POSITION,video_id)
         # YouTube may not have finished generating auto-captions the instant a video stops being
         # live: within CFG.SUBTITLE_GRACE_HOURS, no captions means "try again next run".
@@ -117,6 +120,12 @@ def run(db:DB.PostgresClass, s3:C.H3Client, yt:C.YT_API, channel_names:list[str]
                                               bar_position=BAR_POSITION)
             breaker.record_success()
             tally[outcome] += 1
+        except C.SubtitleBlocked as e:
+            # IP-wide, so not this video's fault: no failed run recorded against it.
+            worker_db.database.rollback()
+            tally["bot_checks"] += 1
+            LOG.logger.error(f"YouTube bot check, pausing the subtitle pass for {block_pause} min. ({e})")
+            return False
         except Exception as e:
             throttled = isinstance(e,C.SubtitleThrottled)
             if throttled:
@@ -132,6 +141,7 @@ def run(db:DB.PostgresClass, s3:C.H3Client, yt:C.YT_API, channel_names:list[str]
                 LOG.logger.warning(f"{video_id}: Failed on {CFG.SUBTITLE_GIVEUP_AFTER_RUNS} separate runs now -- giving up on this video's subtitles.")
         finally:
             ST.set_task(BAR_POSITION,None)
+        return True
 
     ST.set_info(channel="All channels",channel_progress="",phase="Subtitle pass")
     try:
@@ -141,7 +151,15 @@ def run(db:DB.PostgresClass, s3:C.H3Client, yt:C.YT_API, channel_names:list[str]
                     if breaker.tripped:
                         LOG.logger.warning(f"Circuit breaker tripped -- skipping the remaining {len(videos) - bar.n:,} video(s) this run.")
                         break
-                    process_subtitle(video)
+                    # A bot check pauses the pass, then retries the same video; each block in a
+                    # row doubles the pause. Ctrl+C/SIGTERM interrupts the sleep as usual.
+                    while not process_subtitle(video):
+                        resume = datetime.now() + timedelta(minutes=block_pause)
+                        ST.set_info(phase=f"Paused: YouTube bot check, retrying at {resume:%H:%M}")
+                        time.sleep(block_pause * 60)
+                        ST.set_info(phase="Subtitle pass")
+                        block_pause = min(block_pause * 2,CFG.SUBTITLE_BLOCK_PAUSE_MAX_MINUTES)
+                    block_pause = CFG.SUBTITLE_BLOCK_PAUSE_MINUTES
                     bar.update(1)
     finally:
         shutil.rmtree(f"{CFG.DATA_DIRECTORY}/_{CFG.SUBTITLE_TAG}_staging",ignore_errors=True)

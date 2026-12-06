@@ -71,6 +71,13 @@ SUBTITLE_BACKOFF_BASE = 5
 # subtitles for the rest of that pass, so a blocked IP doesn't get hammered further.
 SUBTITLE_CIRCUIT_BREAKER_THRESHOLD = 3
 
+# YouTube's bot check ("Sign in to confirm you're not a bot") blocks every video from this IP,
+# so the subtitle pass pauses this many minutes, then tries the same video again. Each block in
+# a row doubles the pause, up to SUBTITLE_BLOCK_PAUSE_MAX_MINUTES. Blocked videos aren't
+# charged a failed run (SUBTITLE_GIVEUP_AFTER_RUNS).
+SUBTITLE_BLOCK_PAUSE_MINUTES = 30
+SUBTITLE_BLOCK_PAUSE_MAX_MINUTES = 120
+
 # Separate failed *runs* (throttle-exhausted or an unexpected error; not retries within one
 # run) a single video can rack up before it's given up on permanently (its native
 # subtitle_tracks row goes from status 'failed' to 'gave_up'). Some videos (seen on a YouTube

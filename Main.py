@@ -381,18 +381,24 @@ def process_channel(channel_name:str,current_channel:int,channels_total:int) -> 
                     local_vid_stats.unavailable_videos = 1
                     LOG.logger.warning(f"{video_id}: Video inaccessible, skipping. ({e})")
                 except chat_downloader.errors.LoginRequired as e:
-                    # Age-restricted ("Sign in to confirm your age"), members-only and private videos
-                    # all come back as LOGIN_REQUIRED. Left unprocessed since a later run with
-                    # suitable cookies (CFG.COOKIES) may be able to get the chat, but flagged so
-                    # runs without cookies skip it up front.
-                    try:
-                        DB.UpdateEntry(thread_db.cursor,CFG.DB_TABLES["videos"],"login_required",True,"id",video_id)
-                        thread_db.database.commit()
-                    except Exception as db_err:
-                        thread_db.database.rollback()
-                        LOG.logger.error(f"{video_id}: Failed to flag video as login-required: {db_err}",exc_info=True)
-                    local_vid_stats.unavailable_videos = 1
-                    LOG.logger.warning(f"{video_id}: Login required, skipping. ({e})")
+                    if C.is_bot_check(e):
+                        # YouTube's bot check also comes back as LOGIN_REQUIRED, but it blocks this
+                        # IP, not the video: left unprocessed and not flagged, so the next run retries it.
+                        local_vid_stats.error_videos = 1
+                        LOG.logger.warning(f"{video_id}: YouTube bot check, will retry next run. ({e})")
+                    else:
+                        # Age-restricted ("Sign in to confirm your age"), members-only and private videos
+                        # all come back as LOGIN_REQUIRED. Left unprocessed since a later run with
+                        # suitable cookies (CFG.COOKIES) may be able to get the chat, but flagged so
+                        # runs without cookies skip it up front.
+                        try:
+                            DB.UpdateEntry(thread_db.cursor,CFG.DB_TABLES["videos"],"login_required",True,"id",video_id)
+                            thread_db.database.commit()
+                        except Exception as db_err:
+                            thread_db.database.rollback()
+                            LOG.logger.error(f"{video_id}: Failed to flag video as login-required: {db_err}",exc_info=True)
+                        local_vid_stats.unavailable_videos = 1
+                        LOG.logger.warning(f"{video_id}: Login required, skipping. ({e})")
                     rate_limiter.wait()  # Stagger download starts by REQUEST_DELAY across all workers
                 except chat_downloader.errors.ParsingError:
                     # Failed again after the retry above. Not marked processed, so the next run
