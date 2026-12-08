@@ -6,6 +6,9 @@ Downloads the metadata, thumbnails and full chat history (messages, Super Chats,
 
 ---
 
+> [!NOTE]
+> **AI disclosure:** this project was built with heavy use of an AI coding assistant. I learned Python over the course of a couple of weeks, then spent a couple of years playing around with it to see what I could make. The early forms of this program worked but.... not incredibly well. This project has grown from a fun thing I want to mess with coding, to being interested more in the end result. I still have my own personal fun with coding things by hand, but I do not have the personal time outside of an already busy work schedule to learn something this in-depth. At the end of the day, it's my own personal thing that I have hosted here in-case anyone else finds it interesting. I still believe qualified humans are the end-all to quality work. AI is a tool and like all tools, has a use-case.
+
 ## Operation
 
 ### First-time setup
@@ -207,5 +210,3 @@ Don't browse with that profile. YouTube rotates the cookies of a browser that's 
 xenova created the amazing tool that near effortlessly downloads all the messages from a chat. I never made it far enough to figure out how and judging by how infinitely better that program is, I probably would've given up.
 
 https://github.com/xenova/chat-downloader
-
-All the other bits and bobs were written by me and a LOT of heavy lifting by Googling...
