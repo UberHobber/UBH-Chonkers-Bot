@@ -731,22 +731,33 @@ class SubtitleCircuitBreaker:
     def tripped(self) -> bool:
         return self._consecutive >= self._threshold
 
-_GONE_SIGNATURES = ("video unavailable","private video","has been removed","no longer available",
+# "video is unavailable" is YouTube's own wording ("This video is unavailable"); "video
+# unavailable" covers yt-dlp's shorter form. Neither is a substring of the other.
+_GONE_SIGNATURES = ("video unavailable","video is unavailable","private video","has been removed","no longer available",
                     "account associated with this video has been terminated","copyright claim",
                     "members-only","join this channel")
 
 def _is_gone(exc:Exception) -> bool:
     """yt-dlp's errors for a video that's unavailable, private, removed or members-only: there's
     nothing to fetch now, and retrying won't change that."""
-    msg = str(exc).lower()
+    msg = _error_text(exc)
     return any(sig in msg for sig in _GONE_SIGNATURES)
 
 _NOT_YET_SIGNATURES = ("will begin","premieres in","premiere will begin","this live event")
 
 def _is_not_yet(exc:Exception) -> bool:
     """yt-dlp's errors for an upcoming stream or premiere: no captions yet, try a later run."""
-    msg = str(exc).lower()
+    msg = _error_text(exc)
     return any(sig in msg for sig in _NOT_YET_SIGNATURES)
+
+# curl_cffi's network failures (yt-dlp's impersonate transport), e.g. "curl: (28) Connection timed
+# out", "curl: (7) Failed to connect": 6 resolve host, 7 connect, 28 timeout, 35 TLS handshake,
+# 52 empty reply, 55/56 send/receive. Nothing wrong with the video, so it's retried next run.
+_NETWORK_ERROR_PATTERN = re.compile(r"curl: \((6|7|28|35|52|55|56)\)")
+
+def _is_network_error(exc:Exception) -> bool:
+    """A transient connection failure, not a problem with the video."""
+    return _NETWORK_ERROR_PATTERN.search(_error_text(exc)) is not None
 
 _track_stats_warned = False
 # The subtitle glossary, re-read only when it changes (see modules/SubtitleGlossary.py).
@@ -1507,6 +1518,9 @@ class YT_API:
                         _db.database.commit()
                         return "gone"
                     if _is_not_yet(e):
+                        return "deferred"
+                    if _is_network_error(e):
+                        LOG.logger.warning(f"{video_id}: Network error, retrying next run ({str(e)[:160]})")
                         return "deferred"
                     raise
 
