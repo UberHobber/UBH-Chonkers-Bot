@@ -131,6 +131,8 @@ def run(db:DB.PostgresClass, s3:C.H3Client, yt:C.YT_API, channel_names:list[str]
             if throttled:
                 breaker.record_throttle()
                 LOG.logger.warning(f"{video_id}: Subtitle download throttled, giving up on this video for this run.")
+            elif isinstance(e,C.SubtitleTransientError):
+                LOG.logger.warning(f"{e} Retrying next run.")
             else:
                 LOG.logger.error(f"{video_id}: Subtitle download error: {e}")
             worker_db.database.rollback()

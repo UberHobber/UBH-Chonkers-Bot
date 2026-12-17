@@ -605,6 +605,12 @@ class SubtitleThrottled(Exception):
     throttling/blocking this IP, after exhausting CFG.SUBTITLE_MAX_ATTEMPTS retries."""
     pass
 
+class SubtitleTransientError(Exception):
+    """A subtitle download failure that's expected to clear by itself (see _is_caption_404): the
+    caller still records a failed run, so a video that never recovers is given up on in the end,
+    but logs it as a warning rather than an error."""
+    pass
+
 class SubtitleBlocked(SubtitleThrottled):
     """Raised on YouTube's bot check ("Sign in to confirm you're not a bot"). Unlike a 429 it
     blocks this IP for every video, so it isn't retried per video: the pass pauses instead (see
@@ -759,6 +765,14 @@ def _is_network_error(exc:Exception) -> bool:
     """A transient connection failure, not a problem with the video."""
     return _NETWORK_ERROR_PATTERN.search(_error_text(exc)) is not None
 
+# A 404 on the caption file itself, after the watch page listed it: "Unable to download video
+# subtitles for 'ja-orig': HTTP Error 404: Not Found". Seen 3 times in the 2026-12 backfill, and
+# every one succeeded on the next run, so it's retried in the run and then left for the next one.
+_CAPTION_404_PATTERN = re.compile(r"unable to download video subtitles.*http error 404")
+
+def _is_caption_404(exc:Exception) -> bool:
+    return _CAPTION_404_PATTERN.search(_error_text(exc)) is not None
+
 _track_stats_warned = False
 # The subtitle glossary, re-read only when it changes (see modules/SubtitleGlossary.py).
 _glossary_cache = SG.GlossaryCache(LOG.logger)
@@ -794,24 +808,53 @@ def _record_track_stats(cursor,track_id:int,video_id:str,channel_id:str,language
 
 _ORIG_SUFFIX = "-orig"
 
-def _pick_native_track(info:dict[str,Any]) -> str|None:
+# The caption URL's variant parameter on YouTube's machine-translated '-orig' tracks (the captions
+# of its auto-dubbed audio tracks). The real transcript has no variant, or 'unified' / 'gemini'.
+_TRANSLATED_ORIG_VARIANT = "timing-optimized"
+
+def _caption_variant(subtitle:dict[str,Any]) -> str|None:
+    """The variant= parameter of a yt-dlp subtitle format's URL, if any."""
+    query = urllib.parse.urlparse(subtitle.get("url") or "").query
+    return (urllib.parse.parse_qs(query).get("variant") or [None])[0]
+
+def _pick_native_track(info:dict[str,Any],video_id:str="") -> str|None:
     """
-    The native auto-caption track yt-dlp selected (subtitleslangs [".*-orig"]): the key in
-    info["requested_subtitles"] ending in '-orig'. YouTube makes one transcript per video, so
-    there's normally exactly one. If there are two (en and en-US), the one matching
-    info["language"] wins, then the first. None means the video has no auto-captions.
+    The native auto-caption track among those yt-dlp selected (subtitleslangs [".*-orig"]): a key
+    in info["requested_subtitles"] ending in '-orig'. None means the video has no auto-captions.
+
+    A video can list several '-orig' tracks: on auto-dubbed videos YouTube adds one per dub
+    language (e.g. en-orig next to ja-orig on a Japanese stream), machine-translated, marked by
+    variant=timing-optimized in the URL. Those are passed over whenever another track exists.
+    Of what's left, the one matching info["language"] wins (whole tag, then primary subtag), then
+    the only one without any variant. Alphabetical order never decides: it once made 'ar' or 'en'
+    dubs the "native" track of English and Japanese videos. Anything less certain raises
+    RuntimeError rather than store a guess.
     """
-    keys = sorted(k for k in (info.get("requested_subtitles") or {}) if k.endswith(_ORIG_SUFFIX))
+    subtitles = info.get("requested_subtitles") or {}
+    keys = sorted(k for k in subtitles if k.endswith(_ORIG_SUFFIX))
     if not keys:
         return None
+    variants = {key:_caption_variant(subtitles[key]) for key in keys}
+    candidates = [key for key in keys if variants[key] != _TRANSLATED_ORIG_VARIANT] or keys
+    if len(candidates) == 1:
+        if variants[candidates[0]] == _TRANSLATED_ORIG_VARIANT:
+            LOG.logger.warning(f"{video_id}: Only caption track is a dub translation ({candidates[0]}); stored as native.")
+        return candidates[0]
     video_language = (info.get("language") or "").lower()
-    for key in keys:
-        if key[:-len(_ORIG_SUFFIX)].lower() == video_language:
+    for key in candidates:
+        if _track_language(key)[0].lower() == video_language:
             return key
-    for key in keys:
+    for key in candidates:
         if video_language and _track_language(key)[1] == video_language.split("-")[0]:
             return key
-    return keys[0]
+    listed = ", ".join(key + " (" + (variants[key] or "no variant") + ")" for key in candidates)
+    plain = [key for key in candidates if variants[key] is None]
+    if len(plain) == 1:
+        LOG.logger.info(f"{video_id}: Video language {video_language or 'unknown'} matches no caption track ({listed}); using {plain[0]}.")
+        return plain[0]
+    # Storing a guess would put a wrong-language track in as native; failing records a failed run
+    # (and gives up after CFG.SUBTITLE_GIVEUP_AFTER_RUNS), so the video can be looked at.
+    raise RuntimeError(f"{video_id}: Can't tell which caption track is native ({listed}; video language {video_language or 'unknown'})")
 
 def _track_language(key:str) -> tuple[str,str]:
     """('en-US', 'en') for 'en-US-orig': the full tag YouTube gave, and its primary subtag, which
@@ -882,7 +925,9 @@ def _parse_vtt_cues(vtt_path:str) -> list[dict[str,Any]]:
         text = html.unescape(_VTT_TAG.sub("",raw_text)).strip()
         if not text:
             continue
-        cue_lines = text.split("\n")
+        # Lines are compared stripped: YouTube's newer caption files start a cue's later lines
+        # with a space (" word"), which made every repeated line look new.
+        cue_lines = [line.strip() for line in text.split("\n")]
         new_lines = [line for line in cue_lines if line not in prev_lines]
         prev_lines = cue_lines
         if not new_lines:
@@ -1449,6 +1494,8 @@ class YT_API:
             private, removed or age-restricted) or "deferred" (nothing stored, retried next run).
         :raises SubtitleBlocked: YouTube's bot check (is_bot_check), raised on the first attempt:
             it blocks every video, so the caller pauses instead of recording a failure.
+        :raises SubtitleTransientError: the caption file 404'd on every attempt (see _is_caption_404).
+        :raises RuntimeError: the native track can't be told apart from dub tracks (_pick_native_track).
         :raises SubtitleThrottled: every attempt was throttled. Any other failure propagates too;
             the caller records both with DB.RecordSubtitleTrackFailure.
         """
@@ -1487,11 +1534,14 @@ class YT_API:
                     # so a long pass leaked a thread and a few MB per video.
                     with yt_dlp.YoutubeDL(ydl_opts) as ydl: #type:ignore
                         info = ydl.extract_info(url,download=False) or {}
-                        key = _pick_native_track(info)
+                        key = _pick_native_track(info,video_id)
                         # A legacy track that's native English (en, en-US...) is reused as it is,
                         # so it needs no download.
                         if key is not None and not (legacy_track_id is not None and _track_language(key)[1] == "en"):
                             sub_bar.set_description_str(f"Subtitles: downloading {key}")
+                            # Only the chosen track: the download re-selects from subtitleslangs,
+                            # which would also fetch every dub's '-orig' track.
+                            ydl.params["subtitleslangs"] = [re.escape(key)]
                             ydl.process_ie_result(info,download=True)
                             downloaded = True
                     if rate_limiter is not None and attempt == 1:
@@ -1522,6 +1572,13 @@ class YT_API:
                     if _is_network_error(e):
                         LOG.logger.warning(f"{video_id}: Network error, retrying next run ({str(e)[:160]})")
                         return "deferred"
+                    if _is_caption_404(e):
+                        if attempt == CFG.SUBTITLE_MAX_ATTEMPTS:
+                            raise SubtitleTransientError(f"{video_id}: Caption file not found after {attempt} attempt(s): {e}")
+                        wait = CFG.SUBTITLE_BACKOFF_BASE ** attempt
+                        sub_bar.set_description_str(f"Subtitles: caption 404, retrying in {wait:.0f}s")
+                        time.sleep(wait)
+                        continue
                     raise
 
         if key is None:
