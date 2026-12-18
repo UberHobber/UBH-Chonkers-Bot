@@ -824,8 +824,8 @@ def _pick_native_track(info:dict[str,Any],video_id:str="") -> str|None:
 
     A video can list several '-orig' tracks: on auto-dubbed videos YouTube adds one per dub
     language (e.g. en-orig next to ja-orig on a Japanese stream), machine-translated, marked by
-    variant=timing-optimized in the URL. Those are passed over whenever another track exists.
-    Of what's left, the one matching info["language"] wins (whole tag, then primary subtag), then
+    variant=timing-optimized in the URL. Those are never the native track: a video that lists only
+    dubs counts as having no auto-captions (seen on a few Indonesian and Japanese videos). Of the rest, the one matching info["language"] wins (whole tag, then primary subtag), then
     the only one without any variant. Alphabetical order never decides: it once made 'ar' or 'en'
     dubs the "native" track of English and Japanese videos. Anything less certain raises
     RuntimeError rather than store a guess.
@@ -835,10 +835,11 @@ def _pick_native_track(info:dict[str,Any],video_id:str="") -> str|None:
     if not keys:
         return None
     variants = {key:_caption_variant(subtitles[key]) for key in keys}
-    candidates = [key for key in keys if variants[key] != _TRANSLATED_ORIG_VARIANT] or keys
+    candidates = [key for key in keys if variants[key] != _TRANSLATED_ORIG_VARIANT]
+    if not candidates:
+        LOG.logger.info(f"{video_id}: Only dub translations listed ({', '.join(keys)}), no native captions.")
+        return None
     if len(candidates) == 1:
-        if variants[candidates[0]] == _TRANSLATED_ORIG_VARIANT:
-            LOG.logger.warning(f"{video_id}: Only caption track is a dub translation ({candidates[0]}); stored as native.")
         return candidates[0]
     video_language = (info.get("language") or "").lower()
     for key in candidates:
