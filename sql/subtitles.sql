@@ -21,6 +21,12 @@
 -- subtitle_glossary; NULL = raw YouTube text, as stored before Phase 4b). corrected_cues: how
 -- many stored cues differ from the raw JSON (changed or dropped). subtitle_glossary.py apply
 -- re-derives tracks whose hash differs from the current glossary's.
+-- Off-language native tracks are kept as they are: when YouTube transcribed a video in a
+-- language other than its channel's (e.g. a Japanese stream as Korean or Thai: a wrong guess,
+-- or the talent really speaking it), that is the only transcript YouTube has. Analyses filter
+-- them out: keep native tracks in their branch's language (JP/Stars 'ja', EN/Stars_EN 'en',
+-- ID 'id'; ID talents also stream in English, so add 'en' there when English streams count),
+-- or use the wrong-language flag in subtitle_track_stats.
 
 -- public.subtitle_tracks definition
 
