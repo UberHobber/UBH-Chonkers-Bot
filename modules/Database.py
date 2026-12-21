@@ -568,39 +568,6 @@ def ReplaceVideoTags(cursor:psycopg2.extensions.cursor,table:str,video_id:str,ch
     if unique_tags:
         InsertEntries(cursor,table,[{"video_id":video_id,"channel_id":channel_id,"tag_name":tag} for tag in unique_tags])
 
-def RecordSubtitleStats(cursor:psycopg2.extensions.cursor,video_id:str,channel_id:str,language:str,total_subtitles:int,total_words:int,speech_duration_ms:int) -> None:
-    """
-    Upserts video_subtitle_stats for one video/language from precomputed totals. Call this once
-    per video/language right after its cues are written -- see Get_Native_Subtitles in
-    modules/Classes.py, which already has the parsed cue list in memory and passes its totals
-    straight through rather than reading them back from subtitle_cues. Until per-track stats
-    replace this table, only native 'en' and 'id' tracks are recorded: total_words splits on
-    spaces, which is meaningless for Japanese.
-
-    :param cursor: Database cursor object to execute commands.
-    :type cursor: Cursor
-    :param video_id: The video these subtitles belong to.
-    :type video_id: String
-    :param channel_id: The channel the video belongs to (channel_directory.user_id).
-    :type channel_id: String
-    :param language: The track's language (subtitle_tracks.language).
-    :type language: String
-    :param total_subtitles: Number of cues parsed for this video/language.
-    :type total_subtitles: Integer
-    :param total_words: Total word count across those cues.
-    :type total_words: Integer
-    :param speech_duration_ms: Summed (end_ms - start_ms) across those cues.
-    :type speech_duration_ms: Integer
-    """
-    query = 'SELECT record_subtitle_stats(%s,%s,%s,%s,%s,%s)'
-    values = (video_id,channel_id,language,total_subtitles,total_words,speech_duration_ms)
-
-    if CFG.DB_VERBOSE == True:
-        LOG.logger.info(query)
-        LOG.logger.info(values)
-
-    cursor.execute(query,values)
-
 def DeleteEntries(cursor:psycopg2.extensions.cursor,table:str,filter:dict[str,Any]|None=None) -> None:
     """
     Deletes an entry in the target table matching a given filter. Deletes ALL entries if no filter given.
@@ -1066,11 +1033,6 @@ def RecordSubtitleTrackFailure(cursor:psycopg2.extensions.cursor,video_id:str,ch
     cursor.execute(query,values)
     row = cursor.fetchone()
     return row is not None and row[0] == "gave_up"
-
-def DeleteSubtitleStats(cursor:psycopg2.extensions.cursor,video_id:str,language:str) -> None:
-    """Removes a video's video_subtitle_stats row for one language, e.g. once its stored English
-    turns out to be a translation. Caller is responsible for committing."""
-    cursor.execute('DELETE FROM public.video_subtitle_stats WHERE video_id = %s AND language = %s',(video_id,language))
 
 _TRACK_STATS_COLUMNS = ["track_id","stats_method","cue_count","speech_ms","duration_s","speech_coverage_pct",
                         "tokens","chars","oov_pct","tokens_per_speech_min","glossary_hash"]

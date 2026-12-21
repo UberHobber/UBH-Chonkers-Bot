@@ -1474,10 +1474,6 @@ class YT_API:
         it: native English makes it the native track with nothing downloaded; any other language
         makes it 'translated' and the native track is stored next to it.
 
-        video_subtitle_stats is only written for native 'en' and 'id' tracks for now: its word
-        count splits on spaces, which is meaningless for Japanese. A legacy English track that
-        turns out to be a translation loses its stats row.
-
         Each attempt waits on rate_limiter first; yt-dlp sleeps CFG.SUBTITLE_EXTRACT_SLEEP before
         each of its requests. Retries throttles (see _is_throttled) with exponential backoff
         (CFG.SUBTITLE_BACKOFF_BASE ** attempt).
@@ -1632,17 +1628,12 @@ class YT_API:
             cues,_,corrected_cues = glossary.correct(cues,channel_id,language)
         if legacy_track_id is not None:
             DB.ClassifyLegacyTrack(_db.cursor,legacy_track_id,language,language_tag,ytdlp_version)
-            DB.DeleteSubtitleStats(_db.cursor,video_id,"en")
         track_id = DB.UpsertNativeTrack(_db.cursor,video_id,channel_id,"ok",language,language_tag,raw_cue_count,
                                         f"{CFG.SUBTITLE_TAG}/{object_name}.json",ytdlp_version,
                                         glossary.hash if glossary is not None else None,corrected_cues)
         DB.ReplaceSubtitleCues(_db.cursor,track_id,cues)
         DB.UpdateEntry(_db.cursor,"videos","caption_source_language",language,"id",video_id)
         _record_track_stats(_db.cursor,track_id,video_id,channel_id,language,cues,glossary)
-        if language in ("en","id"):
-            total_words = sum(len(cue["text"].split()) for cue in cues)
-            speech_duration_ms = sum(cue["end_ms"] - cue["start_ms"] for cue in cues)
-            DB.RecordSubtitleStats(_db.cursor,video_id,channel_id,language,len(cues),total_words,speech_duration_ms)
         _db.database.commit()
         return "translated" if legacy_track_id is not None else "fetched"
 
