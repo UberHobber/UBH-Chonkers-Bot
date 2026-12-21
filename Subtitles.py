@@ -40,7 +40,7 @@ opened once and cached. Videos that still have a pre-track English ('legacy') tr
 classified by the same request (native English, or a translation of the native track).
 
 Running alongside Main.py is safe: this pass only writes subtitle_tracks, subtitle_cues,
-video_subtitle_stats and videos.caption_source_language, none of which Main.py writes, and it
+subtitle_track_stats and videos.caption_source_language, none of which Main.py writes, and it
 stages files under its own local folder (see _local_root) so Main.py's end-of-channel rmtree
 can't delete its in-flight files. Don't run two subtitle passes at once (e.g. this script plus
 Main.py with SKIP_SUBTITLE_DOWNLOAD = False) -- they'd share that folder and race on the same

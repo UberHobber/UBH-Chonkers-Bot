@@ -2,17 +2,11 @@
 -- do not hand-edit. Change the database, then re-export, or edits are lost on the next export.
 -- See sql/README.md for the order these files must be run in on a fresh database.
 
--- Per-video, per-language subtitle stats. Unlike video_message_stats, this is populated in one
--- shot (not incrementally per-row) by public.record_subtitle_stats(), called right after
--- Get_Subtitles (modules/Classes.py) finishes writing a video's cues for one language --
--- subtitles arrive as a single batch per video/language (unlike chat, which streams in message
--- by message), so there's no need for a running per-cue upsert. See modules/Database.py's
--- RecordSubtitleStats() for the call site. total_subtitles/subtitles_per_min mirror
--- video_message_stats' total_messages/messages_per_min. total_words/words_per_min are a
--- better proxy for actual speaking pace than cue count, since cue segmentation is an artifact
--- of YouTube's ASR chunking, not of how much was said. speech_duration_ms/speech_coverage_pct
--- (sum of each cue's end_ms - start_ms, vs. the video's total duration) flag how much of a
--- video was actually talked over versus silence/music/gameplay-only stretches.
+-- RETIRED: no longer written since 2026-12-20, and nothing reads it; it is dropped, with
+-- record_subtitle_stats(), in the subtitles cleanup. Use subtitle_track_stats instead, which
+-- covers every language. It held per-video, per-language totals from the old English-only
+-- pass: cue count, whitespace word count (meaningless for Japanese, so only native 'en' and
+-- 'id' tracks were recorded at the end) and summed cue duration.
 
 -- public.video_subtitle_stats definition
 
@@ -38,13 +32,7 @@ CREATE TABLE public.video_subtitle_stats (
 
 -- public.record_subtitle_stats definition
 
--- Upserts one video/language's row from precomputed totals (cue count, word count, summed cue
--- duration) rather than aggregating public.subtitles itself -- Get_Subtitles already has the
--- parsed cue list in memory right before it writes them, so passing the totals through avoids
--- a redundant read-back query. Division-by-null-duration (video not yet finished) is guarded
--- the same way finalize_video_message_rate() guards it, though in practice this is only ever
--- called after a video's end_time (and therefore duration) is already set -- Subtitles.py only
--- fetches captions for videos that have finished.
+-- RETIRED with video_subtitle_stats (see above): the bot no longer calls it.
 
 CREATE OR REPLACE FUNCTION public.record_subtitle_stats(p_video_id text, p_channel_id text, p_language text, p_total_subtitles bigint, p_total_words bigint, p_speech_duration_ms bigint)
  RETURNS void
