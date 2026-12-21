@@ -32,28 +32,25 @@ Later files have foreign keys pointing at tables created by earlier ones:
 10. `subtitle_glossary.sql` — `subtitle_glossary` (correct terms; FK to `channel_directory`, step 1)
     and `subtitle_corrections` (rules that fix mis-heard caption text, FK to `subtitle_glossary`).
     Edited with `subtitle_glossary.py`; applied at ingest and by `subtitle_glossary.py apply`.
-11. `video_subtitle_stats.sql` — its `record_subtitle_stats()` FKs `video_subtitle_stats` to
-   `videos` (step 3) and `channel_directory` (step 1); doesn't read the cues itself, but
-   fits here topically since it's the subtitles' rollup table.
-12. `user_channel_activity_stats.sql` — must come before `video_message_stats.sql`:
+11. `user_channel_activity_stats.sql` — must come before `video_message_stats.sql`:
     `record_message_stats()`/`record_message_stats_batch()` (defined in the latter) write to
     `user_first_message`/`user_channel_activity` (defined in the former, renamed from
     `user_first_channel_message` since it now holds far more than a first-message pointer).
-13. `video_message_stats.sql`
-14. `user_channel_superchats.sql` — per-user, per-channel, per-currency superchat totals,
-    also written to by `record_message_stats()` (defined in step 13).
-15. `audience_rollups.sql` — the pre-generated audience (Users/Community: regulars, overlap,
-    retention cohorts) staging and rollup tables, no FKs. Maintained by deltas from `record_message_stats()` (step 13) via
+12. `video_message_stats.sql`
+13. `user_channel_superchats.sql` — per-user, per-channel, per-currency superchat totals,
+    also written to by `record_message_stats()` (defined in step 12).
+14. `audience_rollups.sql` — the pre-generated audience (Users/Community: regulars, overlap,
+    retention cohorts) staging and rollup tables, no FKs. Maintained by deltas from `record_message_stats()` (step 12) via
     `modules/AudienceDeltas.py` and `Database.FoldAudience`. On a database that already has
     data, fill them with `build_audience_baseline.py` (bot stopped). They replaced the dropped
     (2026-11-08) `user_message_rankings` / `user_global_message_rankings` / `user_summary`
     matviews and `refresh_state`, whose per-run rebuilds each read all of `user_channel_activity`.
-16. `channel_video_summary.sql` — a plain view over `channel_directory` (step 1) and `videos`
+15. `channel_video_summary.sql` — a plain view over `channel_directory` (step 1) and `videos`
     (step 3): per-channel video counts and hours, split public vs. members-only.
-17. `processed_status.sql` — a plain view over `branches`/`channel_directory` (step 1) and
+16. `processed_status.sql` — a plain view over `branches`/`channel_directory` (step 1) and
     `videos` (step 3): per-channel count and percentage of public videos processed (members-only
     and upcoming/live videos excluded), with each channel's processing order.
-18. `chat_archive.sql` — `chat_archive` (manifest of chat moved to Parquet on S3 by
+17. `chat_archive.sql` — `chat_archive` (manifest of chat moved to Parquet on S3 by
     `archive_chat.py`; FKs to `videos`, step 3, and `channel_directory`, step 1) and
     `badge_fix_pending` (`compress_raw_chat.py`'s work queue; no FKs).
 

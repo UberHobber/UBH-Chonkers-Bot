@@ -782,7 +782,6 @@ _CORE_SQL_FILES = [
     ("subtitles","subtitles"),
     ("subtitle_stats","subtitle_track_stats"),
     ("subtitle_glossary","subtitle_glossary"),
-    ("video_subtitle_stats","video_subtitle_stats"),
     ("user_channel_activity_stats","user_channel_activity"),
     ("video_message_stats","video_message_stats"),
     ("user_channel_superchats","user_channel_superchats"),
