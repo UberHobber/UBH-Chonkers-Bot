@@ -20,6 +20,7 @@ Downloads the metadata, thumbnails and full chat history (messages, Super Chats,
    - `CONNECT`;
    - `CREATE` on the `public` schema;
    - **`TEMPORARY`**, which `archive_chat.py` needs: `GRANT TEMPORARY ON DATABASE "<db>" TO <role>;`
+   - the **`pg_trgm`** extension, for caption text search. The bot creates it if the role has `CREATE` on the database; otherwise run `CREATE EXTENSION pg_trgm;` in the database once as a superuser.
 3. **Set up an S3-compatible bucket store.** The bot creates one bucket per channel, plus one for user data.
 4. **Create a Google Cloud OAuth 2.0 client** for the YouTube Data API and download its secrets JSON.
 5. **Fill in a secrets folder.** Keep it outside the repo. It needs:
@@ -53,11 +54,12 @@ Each step is safe to re-run, and each picks up where it left off if it's interru
    - if the channel finished with no errors, hands it to a background thread that prepares and archives its finished chat (steps 3 and 4 below) while the bot moves on to the next channel. The thread shows as the **Archive** slot in the monitor. Turn this off with `AUTO_ARCHIVE = False`.
 
    Shorts are marked done without downloading chat. Live and upcoming streams are left for a later run (`SKIP_LIVESTREAMS`, on by default).
-2. *(Optional)* **Download auto-captions:** `Launch.bat Subtitles.py`. This can run on its own or at the same time as `Main.py`. It fetches each public video's **native** auto-captions: YouTube's transcript in the language it transcribed the video in (Japanese, English, Indonesian…). One queue covers every channel: streams first, then uploads, then Shorts, newest first. Each video is a `subtitle_tracks` row plus its `subtitle_cues`; the `subtitles` view keeps the old flat columns. Older English captions that turn out to be YouTube's machine translation of a non-English video are kept as `kind = 'translated'` tracks, so filter on `kind = 'native'` to search what was actually said. A video takes about 8 seconds (`SUBTITLE_REQUEST_DELAY`).
+2. *(Optional)* **Download auto-captions:** `Launch.bat Subtitles.py`. This can run on its own or at the same time as `Main.py`. It fetches each public video's **native** auto-captions: YouTube's transcript in the language it transcribed the video in (Japanese, English, Indonesian…). One queue covers every channel: streams first, then uploads, then Shorts, newest first. Each video is a `subtitle_tracks` row plus its `subtitle_cues`; the `subtitles` view keeps the old flat columns. Older English captions that turn out to be YouTube's machine translation of a non-English video are kept as `kind = 'translated'` tracks, so filter on `kind = 'native'` to search what was actually said. YouTube's dubbed translations ("timing-optimized" tracks) are never taken for the native track; a video that lists only dubs gets no captions. A video takes about 8 seconds (`SUBTITLE_REQUEST_DELAY`).
+   - **Off-language tracks are kept.** Now and then YouTube transcribes a stream in a language other than the channel's (a wrong guess, or the talent really speaking it). That's the only transcript YouTube has, so it's stored as it is: when comparing talents, keep the tracks in the channel's own language, or use the wrong-language flag in `subtitle_track_stats`.
    - **Needs [deno](https://deno.com) 2.3 or newer on PATH.** yt-dlp uses it, with the `yt-dlp-ejs` package from `requirements.txt`, to solve YouTube's JavaScript challenge. pip can't install it.
    - **Machine-translated captions are heavily rate-limited by YouTube.** Since mid-2025 YouTube answers most requests for an auto-*translated* track with HTTP 429 ([yt-dlp #13831](https://github.com/yt-dlp/yt-dlp/issues/13831)). Native captions aren't affected, which is why the pass only fetches those. The adaptive delay and circuit breaker (`SUBTITLE_*` settings) back off if YouTube starts refusing anyway. YouTube's bot check ("Sign in to confirm you're not a bot") blocks every video, so the pass pauses (`SUBTITLE_BLOCK_PAUSE_MINUTES`, doubling while it lasts) and retries the same video without counting a failure. The chat run leaves bot-checked videos for the next run instead of flagging them `login_required`.
    - **Corrections:** YouTube mis-hears names and fan terms the same way every time (`cronie` for Kronii). The subtitle glossary (`subtitle_glossary` and `subtitle_corrections` tables) fixes them in the stored text as each video is saved; the S3 copy stays YouTube's raw transcript. Edit it with `Launch.bat subtitle_glossary.py export`, change the CSVs, then `import`. Run `check` to see what each rule would change, with sample lines, then `apply` to re-correct videos already stored. The glossary also keeps names whole when Japanese text is split into words for the statistics.
-   - **Statistics:** each video's speaking pace and vocabulary are computed as it's saved. `Launch.bat build_subtitle_stats.py` fills in older videos and rebuilds the vocabulary table from the S3 copies (run it after a glossary change too).
+   - **Statistics:** each video's speaking pace and speech time (`subtitle_track_stats`) are computed as it's saved. The vocabulary table (`subtitle_terms`) isn't kept up to date as videos arrive: `Launch.bat build_subtitle_stats.py` rebuilds it, and also fills in stats for older videos, from the S3 copies. Run it after a batch of new videos or a glossary change.
 
 Steps 3 and 4 run automatically for every channel that finishes cleanly. Run them by hand for channels that had errors, to catch up after a run with `AUTO_ARCHIVE` off, or for a channel the bot isn't processing. Both scripts accept `--channel "<name>"` to limit them to one channel, and `--dry-run` to report what they'd do without changing anything.
 
@@ -132,7 +134,8 @@ The `sql/` bootstrap scripts are exported from the live schema (see [`sql/README
 | Chat for videos not yet archived | PostgreSQL `messages` (partitioned by channel) |
 | Archived chat (zstd Parquet, ~10M messages per file) | S3: `<channel bucket>/chat_archive/`, listed in the `chat_archive` table |
 | Raw chat as downloaded (minified gzip JSON) | S3: `<channel bucket>/messages/<video>.json.gz` |
-| Video details, thumbnails and subtitles | S3: `<channel bucket>/details/`, `thumbnails/`, `subtitles/` (members-only videos: `details_members/`, `thumbnails_members/`) |
+| Video details and thumbnails | S3: `<channel bucket>/details/`, `thumbnails/` (members-only videos: `details_members/`, `thumbnails_members/`) |
+| Captions as downloaded | S3: `<channel bucket>/subtitles/<video>/native.<language>.json` (parsed cues, YouTube's raw text) and `.vtt.gz` (the original caption file). Captions from before 2026-12 are `subtitles/<video>.json`. Each track's key is in `subtitle_tracks.s3_key` |
 | User details and profile pictures | S3: `<user bucket>/details/`, `details_members/`, `pfp/` |
 
 The S3 store holds the only copy of archived chat, so it needs to be in your backups.
@@ -151,7 +154,7 @@ Measured on 2026-10-25, with 1.13B chat messages from 110 channels and 4.6M user
 | A user, in Postgres | ~1.15 KB | Spread over `user_ids`, `user_first_message` and `user_channel_activity` |
 | Chat in Postgres before it's archived | ~370 B per message | Freed when the channel is archived |
 | `video_user_seen` | ~12 B per message | The largest Postgres table that never shrinks (16 GB at 1.13B messages) |
-| Subtitles | ~0.09 GB per 1,000 hours of video | Native captions in any language (measured 2026-12); a search index on the text would add 0.05–0.08 |
+| Subtitles | ~0.09 GB per 1,000 hours of video | Native captions in any language (measured 2026-12), plus ~0.035 GB for the trigram text-search index (11 GB at 257M cues) |
 
 How much chat a channel produces depends mostly on its branch. Finished channels averaged about 14k messages per stream hour for JP, 8.6k for EN, 3.3k for ID, 2.7k for Stars EN and 0.9k for Stars.
 
@@ -172,7 +175,7 @@ The main flags at the top of [`modules/Settings.py`](modules/Settings.py):
 | `PROCESS_ALL` / `CHANNEL_SELECTION` | Process every `process = true` channel, or just the named one |
 | `WORKER_COUNT` | Videos downloaded in parallel |
 | `REQUEST_DELAY` | Minimum seconds between chat download starts |
-| `SKIP_SUBTITLE_DOWNLOAD` | Leave captions to `Subtitles.py` instead of the end of `Main.py` |
+| `SKIP_SUBTITLE_DOWNLOAD` | On by default: captions come only from running `Subtitles.py`. `False` also runs the subtitle pass at the end of `Main.py`, for the channels it processed |
 | `USE_COOKIES` | Use cookies for public runs (for age-restricted videos) |
 | `COOKIES_FROM_BROWSER` | Read cookies straight from a browser profile at startup, e.g. `("firefox", "ChonkersBot")`, instead of a hand-exported `cookies.txt` (see below) |
 | `AUTO_ARCHIVE` | Compress and archive each channel that finishes with no errors, in the background while the next channel runs |

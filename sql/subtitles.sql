@@ -2,8 +2,14 @@
 -- do not hand-edit. Change the database, then re-export, or edits are lost on the next export.
 -- See sql/README.md for the order these files must be run in on a fresh database.
 
+-- pg_trgm: the trigram operator class behind idx_subtitle_cues_text_trgm (text search in any
+-- language). It's a trusted extension: a role with CREATE on the database can create it,
+-- otherwise run this line once as a superuser before the bot's first start.
+CREATE EXTENSION IF NOT EXISTS pg_trgm;
+
+
 -- One row per (video, caption track): what was fetched and what it is. Replaced the flat
--- subtitles table on 2026-12-02 (that table is now subtitles_legacy, and subtitles is a view).
+-- subtitles table on 2026-12-02 (renamed subtitles_legacy, dropped 2026-12-20; subtitles is a view).
 -- kind: 'native' = YouTube's auto-caption track in the language it transcribed the video in
 -- (yt-dlp's '<lang>-orig'; never throttled); 'translated' = YouTube's machine translation of
 -- it (e.g. English from Japanese; source_language says from what); 'legacy' = an English track
@@ -62,13 +68,14 @@ CREATE INDEX idx_subtitle_tracks_channel ON public.subtitle_tracks USING btree (
 CREATE UNIQUE INDEX idx_subtitle_tracks_one_native ON public.subtitle_tracks USING btree (video_id) WHERE (kind = 'native'::text);
 
 
--- Caption cues, one row per cue of a subtitle_tracks row, in seq order. Primary key only:
--- the old table's FTS index was dropped (10 scans ever, useless for Japanese), and the
--- trigram index (the only search that works for Japanese, min. 3-character queries) is built
--- once, CONCURRENTLY, after the native backfill -- maintaining GIN indexes row by row through
--- a long backfill is the most expensive write path on the database server's disk. Measured
--- 2026-12-02: about 0.09 GB per 1,000 hours of video with the key only, similar for Japanese
--- and English; the trigram index adds 0.05 (en) to 0.08 (ja). Don't aggregate this table on
+-- Caption cues, one row per cue of a subtitle_tracks row, in seq order. The old table's FTS
+-- index was dropped (10 scans ever, useless for Japanese). idx_subtitle_cues_text_trgm (pg_trgm
+-- GIN) serves LIKE/ILIKE '%...%' text search in any language, Japanese included (3+ characters):
+-- built CONCURRENTLY on 2026-12-20, after the native backfill (47 min, 11 GB for 257M cues, about
+-- 0.035 GB per 1,000 hours). Join subtitle_tracks and filter by channel and kind, as the subtitles
+-- view does. Without the trigram index the key alone is about 0.09 GB per 1,000 hours. A first,
+-- identical build attempt the same evening coincided with the database server's NVMe dropping off
+-- the bus; don't rebuild it casually. Don't aggregate this table on
 -- the server: statistics come from the per-track rollups, and recomputes run on the PC from S3.
 
 -- public.subtitle_cues definition
@@ -86,6 +93,7 @@ CREATE TABLE public.subtitle_cues (
 	CONSTRAINT pk_subtitle_cues PRIMARY KEY (track_id, seq),
 	CONSTRAINT subtitle_cues_track_id_fk FOREIGN KEY (track_id) REFERENCES public.subtitle_tracks(track_id) ON DELETE CASCADE
 );
+CREATE INDEX idx_subtitle_cues_text_trgm ON public.subtitle_cues USING gin (text gin_trgm_ops);
 
 
 -- public.subtitles definition

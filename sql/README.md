@@ -24,11 +24,11 @@ Later files have foreign keys pointing at tables created by earlier ones:
 7. `nicknames.sql`
 8. `subtitles.sql` — `subtitle_tracks` (one row per video and caption track; FKs to `videos`,
    step 3, and `channel_directory`, step 1), `subtitle_cues`, and the `subtitles` view over them,
-   which keeps the old flat table's columns. Its anchor is the `subtitles` view. The pre-track
-   table, renamed `subtitles_legacy` in 2026-12, isn't in this file: a fresh database doesn't need it.
+   which keeps the old flat table's columns. Its anchor is the `subtitles` view.
 9. `subtitle_stats.sql` — `subtitle_track_stats` (per-track speech statistics, FK to
    `subtitle_tracks` from step 8), `subtitle_language_baseline` and `subtitle_terms` (FK to
-   `channel_directory`, step 1). Filled at ingest and by `build_subtitle_stats.py`.
+   `channel_directory`, step 1). `subtitle_track_stats` is filled at ingest, and all three by
+   `build_subtitle_stats.py` (the only thing that rebuilds `subtitle_terms` and the baseline).
 10. `subtitle_glossary.sql` — `subtitle_glossary` (correct terms; FK to `channel_directory`, step 1)
     and `subtitle_corrections` (rules that fix mis-heard caption text, FK to `subtitle_glossary`).
     Edited with `subtitle_glossary.py`; applied at ingest and by `subtitle_glossary.py apply`.
