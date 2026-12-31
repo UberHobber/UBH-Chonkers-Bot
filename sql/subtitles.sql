@@ -20,8 +20,9 @@ CREATE EXTENSION IF NOT EXISTS pg_trgm;
 -- 'gone' (private, removed, members-only or age-restricted). Subtitles.py queues a video while
 -- it has no native row or its native row is 'failed' (DB.GetSubtitleQueue). A video whose
 -- captions aren't ready yet after it ends gets no row, so it's simply queued again.
--- s3_key is the parsed cue JSON on S3 (legacy: subtitles/<id>.json; new tracks:
--- subtitles/<id>/<kind>.<language>.json). At most one native track per video.
+-- s3_key is the parsed cue JSON on S3, subtitles/<id>/<kind>.<language>.json: one language,
+-- YouTube's raw text, HTML-unescaped (pre-2026-12 subtitles/<id>.json objects were rewritten
+-- into this layout on 2026-12-23). At most one native track per video.
 -- cue_count counts the cues in that JSON; the stored rows can be fewer (drop corrections).
 -- glossary_hash: the subtitle glossary the stored cue text was corrected with (see
 -- subtitle_glossary; NULL = raw YouTube text, as stored before Phase 4b). corrected_cues: how

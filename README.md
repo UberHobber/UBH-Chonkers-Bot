@@ -135,7 +135,7 @@ The `sql/` bootstrap scripts are exported from the live schema (see [`sql/README
 | Archived chat (zstd Parquet, ~10M messages per file) | S3: `<channel bucket>/chat_archive/`, listed in the `chat_archive` table |
 | Raw chat as downloaded (minified gzip JSON) | S3: `<channel bucket>/messages/<video>.json.gz` |
 | Video details and thumbnails | S3: `<channel bucket>/details/`, `thumbnails/` (members-only videos: `details_members/`, `thumbnails_members/`) |
-| Captions as downloaded | S3: `<channel bucket>/subtitles/<video>/native.<language>.json` (parsed cues, YouTube's raw text) and `.vtt.gz` (the original caption file). Captions from before 2026-12 are `subtitles/<video>.json`. Each track's key is in `subtitle_tracks.s3_key` |
+| Captions as downloaded | S3: `<channel bucket>/subtitles/<video>/native.<language>.json` (parsed cues, YouTube's raw text) and `.vtt.gz` (the original caption file; captions fetched before 2026-12 have only the `.json`, and their translated or unclassified English tracks are `translated.en.json` / `legacy.en.json`). Each track's key is in `subtitle_tracks.s3_key` |
 | User details and profile pictures | S3: `<user bucket>/details/`, `details_members/`, `pfp/` |
 
 The S3 store holds the only copy of archived chat, so it needs to be in your backups.

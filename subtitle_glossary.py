@@ -1,5 +1,5 @@
 # Native Stuff
-import argparse,csv,html,os,random,re,sys,time
+import argparse,csv,os,random,re,sys,time
 from collections import Counter,defaultdict
 from concurrent.futures import ThreadPoolExecutor
 
@@ -50,14 +50,15 @@ the full sample list goes to DIR/check_<hash>.csv. Run it after every edit, befo
 hits real speech gets narrowed (a channel, a regex) or switched off.
 
 Apply works on native 'ok' tracks whose glossary_hash differs from the current glossary. Each is
-re-derived from its raw S3 JSON (legacy-format objects also get the HTML unescaping the old parser
-skipped) and compared with what the database holds:
-- nothing to change, and nothing changed before (corrected_cues 0, or raw text): only the track's
-  glossary_hash is updated, in batches; its cues aren't read
-- otherwise its cue rows are read (a primary-key range) and only the differing rows are written.
-One transaction per track, safe while the subtitle pass runs, and safe to stop and re-run. The
-first apply rewrites many legacy rows (their &gt;&gt; markers): run it with the database server's
-fan on. Then run build_subtitle_stats.py, which recomputes stats and vocabulary with the glossary.
+re-derived from its raw S3 JSON and compared with what the database holds:
+- nothing to change, and nothing changed before (corrected_cues 0): only the track's glossary_hash
+  is updated, in batches; its cues aren't read
+- otherwise, and always for a track never corrected (no glossary_hash: e.g. a pre-2026-12 track
+  that was classified later, whose stored rows can still hold HTML entities such as &gt;&gt;), its
+  cue rows are read (a primary-key range) and only the differing rows are written.
+One transaction per track, safe while the subtitle pass runs, and safe to stop and re-run. A big
+apply (thousands of rewritten tracks) is heavy on the database server's disk: run it with the fan
+on. Then run build_subtitle_stats.py, which recomputes stats and vocabulary with the glossary.
 """
 
 DEFAULT_DIR = os.path.join(CFG.DATA_DIRECTORY,"subtitle_glossary")
@@ -89,23 +90,9 @@ def _blank(value:str|None) -> str|None:
     value = (value or "").strip()
     return value or None
 
-def _is_legacy_key(s3_key:str) -> bool:
-    return "/" not in s3_key.split("/",1)[1]
-
-def _raw(track:dict,s3) -> tuple[list[dict],int]:
-    """
-    A track's raw cues as the parser would make them today, and how many cues that changes from
-    the JSON: legacy-format JSON (and the legacy rows copied from it) predates the parser's HTML
-    unescaping (&gt;&gt;, YouTube's speaker-change marker).
-    """
-    cues = [{"seq":c["seq"],"start_ms":c["start_ms"],"end_ms":c["end_ms"],"text":c["text"]} for c in fetch_raw_cues(s3,track)]
-    unescaped = 0
-    if _is_legacy_key(track["s3_key"]):
-        for c in cues:
-            text = html.unescape(c["text"])
-            unescaped += text != c["text"]
-            c["text"] = text
-    return cues,unescaped
+def _raw(track:dict,s3) -> list[dict]:
+    """A track's raw cues, as the parser made them, from its S3 JSON."""
+    return [{"seq":c["seq"],"start_ms":c["start_ms"],"end_ms":c["end_ms"],"text":c["text"]} for c in fetch_raw_cues(s3,track)]
 
 def _tracks(cursor,args,stale_hash:str|None=None) -> list[dict]:
     query = """
@@ -142,30 +129,29 @@ def _scan(tracks:list[dict],glossary:SG.Glossary,handle) -> None:
             futures = [(t,pool.submit(_raw,t,s3)) for t in chunk]
             for track,future in futures:
                 try:
-                    raw,unescaped = future.result()
+                    raw = future.result()
                 except Exception as e:
                     errors += 1
                     if errors <= 20:
                         print(f"  track {track['track_id']} ({track['s3_key']}): {type(e).__name__}: {e}",flush=True)
                     continue
-                handle(track,raw,unescaped)
+                handle(track,raw)
             done = chunk_start + len(chunk)
             rate = done / max(time.time() - started,0.001)
             print(f"  {done:,}/{len(tracks):,} track(s) ({rate:.0f}/s, ~{(len(tracks) - done) / rate / 60:.0f} min left), {errors:,} error(s)",flush=True)
 
-def _plan(track:dict,raw:list[dict],unescaped:int,derived:list[dict]) -> tuple[bool,int]:
+def _plan(track:dict,raw:list[dict],derived:list[dict]) -> tuple[bool,int]:
     """
     (whether the track's stored cues must be read and rewritten, its new corrected_cues: derived
     cues that differ from the raw ones, changed or dropped). Only the hash needs updating when
-    nothing differs now and the stored rows are known to be raw: corrected with nothing before,
-    or never corrected and not a legacy object with escaped entities.
+    nothing differs now and the stored rows are known to be raw: corrected before with a glossary
+    that changed nothing. A track never corrected (no glossary_hash) is always read and compared:
+    its rows may predate the parser's HTML unescaping (rows copied from the pre-2026-12 table).
     """
     by_seq = {c["seq"]:c["text"] for c in derived}
     diff = sum(1 for c in raw if by_seq.get(c["seq"]) != c["text"])
-    if diff:
+    if diff or track["glossary_hash"] is None:
         return True,diff
-    if track["glossary_hash"] is None:
-        return unescaped > 0,0
     return track["corrected_cues"] != 0,0
 
 # ---- export / import -------------------------------------------------------------------------
@@ -367,14 +353,14 @@ def cmd_check(args) -> None:
     samples:dict[int,list] = defaultdict(list)
     tally = {"tracks":0,"stamp":0,"sync":0,"cues":0}
 
-    def handle(track,raw,unescaped):
+    def handle(track,raw):
         derived,hits,_ = glossary.correct(raw,track["channel_id"],track["language"])
         tally["tracks"] += 1
         if track["glossary_hash"] != glossary.hash:
-            sync,diff = _plan(track,raw,unescaped,derived)
+            sync,diff = _plan(track,raw,derived)
             if sync:
                 tally["sync"] += 1
-                tally["cues"] += diff + (unescaped if track["glossary_hash"] is None else 0)
+                tally["cues"] += diff
             else:
                 tally["stamp"] += 1
         if not hits:
@@ -440,9 +426,9 @@ def cmd_apply(args) -> None:
         db.database.commit()
         pending.clear()
 
-    def handle(track,raw,unescaped):
+    def handle(track,raw):
         derived,_,_ = glossary.correct(raw,track["channel_id"],track["language"])
-        sync,diff = _plan(track,raw,unescaped,derived)
+        sync,diff = _plan(track,raw,derived)
         if not sync:
             tally["stamped"] += 1
             pending.append((track["track_id"],track["glossary_hash"]))
@@ -451,7 +437,7 @@ def cmd_apply(args) -> None:
             return
         if not args.yes:
             tally["synced"] += 1
-            tally["rows"] += diff + (unescaped if track["glossary_hash"] is None else 0)
+            tally["rows"] += diff
             return
         cursor.execute("""SELECT 1 FROM public.subtitle_tracks
                           WHERE track_id = %s AND kind = 'native' AND status = 'ok' AND glossary_hash IS NOT DISTINCT FROM %s
