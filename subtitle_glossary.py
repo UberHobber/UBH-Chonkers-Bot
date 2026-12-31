@@ -96,6 +96,9 @@ Review finds words for the glossary; it changes nothing. It reads no caption tex
    correct. Each row has a ready glossary_row and/or rule_row to paste into the two CSVs (the rule
    is limited to the top talent when they have 60%+ of the uses; blank its channel to apply it to
    everyone), plus sample lines with links. Nothing is added until you paste rows, import and check.
+   A fix whose rule would also change correct text (in Japanese a pattern matches inside words:
+   ちゃま -> はあちゃま would rewrite every はあちゃま) gets no rule_row, only a warning; import
+   refuses such a rule too.
 """
 
 DEFAULT_DIR = os.path.join(CFG.DATA_DIRECTORY,"subtitle_glossary")
@@ -229,6 +232,19 @@ def _read_csv(path:str,fields:list[str]) -> list[dict[str,str]]:
             raise SystemExit(f"{path}: missing column(s) {', '.join(missing)}")
         return [row for row in reader if any((v or "").strip() for v in row.values())]
 
+def rule_breaks(pattern:str,is_regex:bool,language:str,term:str,others:list[str]) -> list[str]:
+    """
+    Correct text a replace rule would change: its own term (in Japanese a pattern matches inside
+    words, so ちゃま -> はあちゃま would turn every はあちゃま into はあはあちゃま) and the other
+    glossary terms given. Empty when the rule is safe that way.
+    """
+    regex = SG.compile_pattern(pattern,is_regex,language,"replace")
+    hits = []
+    for text in [term] + [t for t in others if t != term]:
+        if regex.sub(lambda m: SG._replacement(m.group(0),term),text) != text:
+            hits.append(text)
+    return hits
+
 def cmd_import(args) -> None:
     folder = args.dir or DEFAULT_DIR
     glossary_csv = _read_csv(os.path.join(folder,"subtitle_glossary.csv"),GLOSSARY_FIELDS)
@@ -294,6 +310,16 @@ def cmd_import(args) -> None:
                           "enabled":_bool(row["enabled"],True),"note":_blank(row["note"])}
         except (ValueError,re.error) as e:
             problems.append(f"{line}: {e}")
+    # A replace rule must not change correct text: its own term, or another glossary term it
+    # applies to (same language or every language; same channel or everyone).
+    for (language,channel_id,pattern),rule in rules.items():
+        if rule["action"] != "replace" or not rule["enabled"]:
+            continue
+        others = [k[2] for k in terms if k[0] in (language,None) and (k[1] is None or channel_id is None or k[1] == channel_id)]
+        broken = rule_breaks(pattern,rule["is_regex"],language,rule["term_key"][2],others)
+        if broken:
+            problems.append(f"subtitle_corrections.csv rule {pattern!r} -> {rule['term_key'][2]!r} [{language}] would also change "
+                            f"correct text: {', '.join(map(repr,broken[:3]))}. Use a longer pattern, or a regex that excludes it")
     if problems:
         print("Nothing imported:\n  " + "\n  ".join(problems))
         sys.exit(1)
@@ -775,9 +801,11 @@ nicknames, greetings and catchphrases from fan wikis when given, are correct spe
 often one of them, but doesn't have to be. A word that is one of them, or a plural or possessive of
 one, is "correct" unless it's misspelled (then "fix" to the wiki's spelling)."""
 
-def _ollama(url:str,model:str,system:str,prompt:str) -> dict:
+def _ollama(url:str,model:str,system:str,prompt:str,think:bool=True) -> dict:
+    """One structured answer. think=False is the fallback: a model sometimes spends its whole
+    answer on thinking and returns empty content, and at temperature 0 a plain retry does the same."""
     import json,urllib.request
-    body = {"model":model,"stream":False,"think":True,"format":_REVIEW_SCHEMA,"keep_alive":"15m",
+    body = {"model":model,"stream":False,"think":think,"format":_REVIEW_SCHEMA,"keep_alive":"15m",
             "options":{"temperature":0,"num_ctx":16384},
             "messages":[{"role":"system","content":system},{"role":"user","content":prompt}]}
     request = urllib.request.Request(f"{url}/api/chat",json.dumps(body).encode(),{"Content-Type":"application/json"})
@@ -1086,7 +1114,7 @@ def cmd_review(args) -> None:
             for n,(cand,system,prompt,key) in enumerate(todo,start=1):
                 for attempt in (1,2):
                     try:
-                        answers[key] = _ollama(url,model,system,prompt)
+                        answers[key] = _ollama(url,model,system,prompt,think=attempt == 1)
                         cache_file.write(json.dumps({"key":key,"model":model,"word":cand["word"],"answer":answers[key]},ensure_ascii=False) + "\n")
                         cache_file.flush()
                         break
@@ -1129,7 +1157,7 @@ def cmd_review(args) -> None:
         else:
             status = "unsure"
         cand["status"],cand["answers"] = status,got
-        cand["glossary_row"] = cand["rule_row"] = ""
+        cand["glossary_row"] = cand["rule_row"] = cand["warning"] = ""
         language = cand["language"]
         scope = channels[cand["channel_id"]]["name"] if cand["share"] >= REVIEW_SCOPE_SHARE else ""
         if fixes:
@@ -1142,7 +1170,14 @@ def cmd_review(args) -> None:
             kind = chosen.get("kind") or "other"
             if (language,fix.casefold()) not in glossary_lower and (None,fix.casefold()) not in glossary_lower:
                 cand["glossary_row"] = _csv_line([fix,"" if kind == "name" else language,"",kind,"","true",f"review {today}"])
-            cand["rule_row"] = _csv_line([pattern,"replace",fix,language,scope,"false","true",f"review {today}"])
+            others = [t["term"] for t in glossary.terms if t["language"] in (language,None)
+                      and (t["channel_id"] is None or not scope or t["channel_id"] == cand["channel_id"])]
+            broken = rule_breaks(pattern,False,language,fix,others)
+            if broken:
+                cand["warning"] = (f"no rule_row: {pattern} -> {fix} would also change correct text "
+                                   f"({', '.join(broken[:3])}); write a longer pattern or a regex by hand")
+            else:
+                cand["rule_row"] = _csv_line([pattern,"replace",fix,language,scope,"false","true",f"review {today}"])
         elif status == "correct term":
             kinds = Counter(a.get("kind") or "other" for a in valid.values())
             surfaces = Counter(s["surface"] for s in cand["samples"])
@@ -1157,7 +1192,7 @@ def cmd_review(args) -> None:
         for m in models:
             short = m.split(":")[0]
             header += [f"{short}_verdict",f"{short}_fix",f"{short}_reason"]
-        header += ["glossary_row","rule_row"]
+        header += ["glossary_row","rule_row","warning"]
         for n in range(1,REVIEW_SAMPLES + 1):
             header += [f"sample_{n}",f"link_{n}"]
         writer.writerow(header)
@@ -1167,7 +1202,7 @@ def cmd_review(args) -> None:
             for m in models:
                 a = c["answers"].get(m) or {}
                 row += [a.get("verdict",""),a.get("fix",""),a.get("reason","")]
-            row += [c["glossary_row"],c["rule_row"]]
+            row += [c["glossary_row"],c["rule_row"],c["warning"]]
             for n in range(REVIEW_SAMPLES):
                 s = c["samples"][n] if n < len(c["samples"]) else {}
                 row += [s.get("text",""),s.get("link","")]
