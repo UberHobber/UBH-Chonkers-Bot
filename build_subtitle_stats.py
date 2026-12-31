@@ -82,14 +82,10 @@ def s3_client():
                         config=BotocoreConfig(response_checksum_validation="when_required"))
 
 def fetch_raw_cues(s3,track:dict) -> list[dict]:
-    """One track's raw cues from its S3 JSON (track: s3_key, db_suffix, kind, language). Legacy
-    objects (subtitles/{id}.json) hold every language the old code fetched in one list, so only
-    this track's language is kept."""
+    """One track's raw cues from its S3 JSON (track: s3_key, db_suffix): one language per object,
+    subtitles/{id}/<kind>.<language>.json."""
     body = s3.get_object(Bucket=track["db_suffix"],Key=track["s3_key"])["Body"].read()
-    cues = json.loads(body)
-    if track["kind"] != "native" or "/" not in track["s3_key"].split("/",1)[1]:
-        cues = [c for c in cues if c.get("language",track["language"]) == track["language"]]
-    return cues
+    return json.loads(body)
 
 def _analyze_track(track:dict) -> tuple[int,dict|None,list[tuple[str,int]],str|None]:
     """Fetches one track's raw cues, corrects them (native tracks only: a translation is YouTube's

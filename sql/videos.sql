@@ -4,20 +4,9 @@
 
 -- public.videos definition
 
--- subtitles_processed tracks the subtitle-download pipeline (Subtitles.py) independently
--- of the chat/video 'processed' flag above -- the two used to be coupled (subtitles were
--- only ever attempted once, inline, right after a video's chat finished), which meant a
--- throttled/failed subtitle attempt was never retried once 'processed' went true. Videos
--- that already had subtitle rows before this column existed were set true by a one-time
--- backfill (since removed).
---
--- subtitles_fail_count counts separate runs (not in-run retries) where this video's
--- subtitle download exhausted every attempt throttled (see RecordSubtitleThrottle in
--- Database.py, called from Subtitles.py). Once it reaches CFG.SUBTITLE_GIVEUP_AFTER_RUNS,
--- subtitles_processed is forced true so the video stops being retried forever -- some
--- videos (seen on a YouTube Short) get a real, consistent 429 from YouTube's caption
--- endpoint no matter how the request is paced, which is not something retrying within a
--- run can ever get past.
+-- Subtitle progress isn't kept here: subtitle_tracks has it (a video is queued while it has
+-- no native row or its native row failed; see DB.GetSubtitleQueue). The old
+-- subtitles_processed / subtitles_fail_count columns were dropped on 2026-12-20.
 --
 -- video_type is 'stream', 'upload' or 'short' -- set by Classify_Video in
 -- modules/Classes.py. Use it rather than livestream (which clears once YouTube finishes
@@ -35,14 +24,11 @@
 -- itself. Unlike duration (end_time - start_time, only ever set for livestreams), it's
 -- known for uploads and Shorts too. NULL while a stream is upcoming/live (API reports P0D).
 --
--- caption_source_language is the language YouTube auto-transcribed this video in, i.e. what
--- its English subtitles came from: 'en' = native English, anything else ('ja', 'id', ...)
--- = the 'en' rows are YouTube's machine translation from that language. Read from the
--- downloaded track's URL (lang=ja&tlang=en) by Get_Subtitles, so it costs no extra
--- request; see _caption_source_language in modules/Classes.py. NULL = not recorded: no
--- captions, not fetched yet, or fetched before this column existed (2026-10-25 --
--- those aren't re-fetched just for this). One language per video: YouTube doesn't
--- follow language switches within a stream.
+-- caption_source_language is the language YouTube auto-transcribed this video in: the
+-- language of its native subtitle_tracks row, set by Get_Native_Subtitles (modules/Classes.py)
+-- when it stores or classifies that track. NULL = no native track stored (no captions, gone,
+-- or not fetched yet). One language per video: YouTube doesn't follow language switches
+-- within a stream.
 --
 -- login_required is set by Main.py when chat_downloader raises LoginRequired (YouTube's
 -- LOGIN_REQUIRED playability status: age-restricted, members-only or private videos).
@@ -79,8 +65,6 @@ CREATE TABLE public.videos (
 	duration int8 GENERATED ALWAYS AS (EXTRACT(epoch FROM (end_time - start_time))) STORED NULL,
 	members bool DEFAULT false NOT NULL,
 	channel_id text NOT NULL,
-	subtitles_processed bool DEFAULT false NOT NULL,
-	subtitles_fail_count int4 DEFAULT 0 NOT NULL,
 	video_type text NULL,
 	content_duration int8 NULL,
 	login_required bool DEFAULT false NOT NULL,
@@ -96,4 +80,3 @@ CREATE INDEX idx_videos_end_time ON public.videos USING btree (end_time);
 CREATE INDEX idx_videos_published ON public.videos USING btree (publishedat);
 CREATE INDEX idx_videos_scheduled ON public.videos USING btree (scheduled_start);
 CREATE INDEX idx_videos_start_time ON public.videos USING btree (start_time);
-CREATE INDEX idx_videos_subtitles_processed ON public.videos USING btree (channel_id, members) WHERE (subtitles_processed = false);
