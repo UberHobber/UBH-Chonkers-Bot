@@ -466,6 +466,8 @@ def process_channel(channel_name:str,current_channel:int,channels_total:int) -> 
                     vidbar.update(1)
 
     LOG.logger.info("Video and chat processing complete.\n")
+    for field in ("success_videos","no_chat_videos","unavailable_videos","error_videos"):
+        setattr(run_vid_stats,field,getattr(run_vid_stats,field) + getattr(vid_stats,field))
 
     #######################
     ### USER PROCESSING ###
@@ -555,6 +557,7 @@ if not CFG.SKIP_CHAT_DOWNLOAD:
     LOG.logger.info(f"{len(known_user_ids):,} known user ID(s) loaded.")
 
 channels_with_errors:dict[str,int] = {} # For the end-of-run summary
+run_vid_stats = C.VideoStats() # Video counts over every channel, for the status file's results
 for channel_index,channel_name in enumerate(CFG.CHANNELS_TO_PROCESS):
     CFG.select_channel(channel_name)
     if not CFG.GET_MEMBERS_CHAT:
@@ -580,7 +583,7 @@ for channel_index,channel_name in enumerate(CFG.CHANNELS_TO_PROCESS):
 # process's already-open db/s3/yt so it doesn't re-open connections or re-fire CFG's
 # interactive prompts the way a fresh subprocess would.
 import Subtitles
-Subtitles.run(db,s3,yt,CFG.CHANNELS_TO_PROCESS)
+subtitle_results = Subtitles.run(db,s3,yt,CFG.CHANNELS_TO_PROCESS)
 
 if archiver is not None:
     ST.set_info(channel=None,channel_progress=None,phase="Waiting for archive")
@@ -599,5 +602,24 @@ if archiver is not None:
 if AL.alert_count():
     summary_lines.append(f"{AL.alert_count():,} error line(s) were posted as alerts during the run.")
 run_summary = "\n".join(summary_lines)
+
+# The same, as plain numbers in status_Main.json for monitoring (no names or IDs). A run that
+# crashes before here has no results; its state already says so. The in-process subtitle pass's
+# counts get their own field so they don't overwrite these.
+results = {
+    "channels":len(CFG.CHANNELS_TO_PROCESS),
+    "channels_with_errors":len(channels_with_errors),
+    "videos_ok":run_vid_stats.success_videos,
+    "videos_no_chat":run_vid_stats.no_chat_videos,
+    "videos_unavailable":run_vid_stats.unavailable_videos,
+    "videos_error":run_vid_stats.error_videos,
+    "alerts":AL.alert_count() # 0 when no alert webhook is set
+}
+if archiver is not None:
+    results["messages_archived"] = archiver.rows
+    results["channels_archive_failed"] = len(archiver.failed)
+ST.set_info(results=results)
+if subtitle_results is not None:
+    ST.set_info(subtitle_results=subtitle_results)
 LOG.logger.info(f"\n{run_summary}")
 AL.summary(run_summary,problems=bool(channels_with_errors or (archiver is not None and archiver.failed) or AL.alert_count()))

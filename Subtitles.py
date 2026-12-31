@@ -56,7 +56,7 @@ def _local_root(db_suffix:str) -> str:
     """
     return f"{CFG.DATA_DIRECTORY}/_{CFG.SUBTITLE_TAG}_staging/{db_suffix}"
 
-def run(db:DB.PostgresClass, s3:C.H3Client, yt:C.YT_API, channel_names:list[str], force:bool=False) -> None:
+def run(db:DB.PostgresClass, s3:C.H3Client, yt:C.YT_API, channel_names:list[str], force:bool=False) -> dict[str,int]|None:
     """
     Subtitle pass over every channel in channel_names, as one queue.
 
@@ -67,6 +67,8 @@ def run(db:DB.PostgresClass, s3:C.H3Client, yt:C.YT_API, channel_names:list[str]
     progress is left undone, and it's simply queued again next run.
 
     :param force: Run even if CFG.SKIP_SUBTITLE_DOWNLOAD is set. Used by the standalone entry point.
+    :returns: The pass's counts for the status file -- {"queued": n, **tally}, plain numbers only --
+        or None when the pass was skipped.
     :type force: Boolean
     """
     if CFG.SKIP_SUBTITLE_DOWNLOAD and not force:
@@ -80,14 +82,14 @@ def run(db:DB.PostgresClass, s3:C.H3Client, yt:C.YT_API, channel_names:list[str]
     videos = DB.GetSubtitleQueue(db.cursor,list(channels))
     db.database.commit()
     LOG.logger.info(f"Subtitle pass: {len(videos):,} video(s) queued across {len(channels)} channel(s).")
+    tally = {"fetched":0,"classified":0,"translated":0,"no_captions":0,"gone":0,"deferred":0,"failed":0,"gave_up":0,"skipped":0,"bot_checks":0}
     if not videos:
-        return
+        return {"queued":0,**tally} # same fields every run, so a quiet day still reads as zeros
 
     rate_limiter = C.AdaptiveRateLimiter(CFG.SUBTITLE_REQUEST_DELAY,CFG.SUBTITLE_REQUEST_DELAY_CEILING)
     breaker = C.SubtitleCircuitBreaker(CFG.SUBTITLE_CIRCUIT_BREAKER_THRESHOLD)
     worker_db = DB.PostgresClass()
     buckets:dict[str,C.H3Bucket|None] = {}
-    tally = {"fetched":0,"classified":0,"translated":0,"no_captions":0,"gone":0,"deferred":0,"failed":0,"gave_up":0,"skipped":0,"bot_checks":0}
     BAR_POSITION = 1
     block_pause = CFG.SUBTITLE_BLOCK_PAUSE_MINUTES
 
@@ -168,6 +170,7 @@ def run(db:DB.PostgresClass, s3:C.H3Client, yt:C.YT_API, channel_names:list[str]
         worker_db.Close()
 
     LOG.logger.info("Subtitle pass complete: " + ", ".join(f"{count:,} {name.replace('_',' ')}" for name,count in tally.items() if count) + f" out of {len(videos):,} video(s).\n")
+    return {"queued":len(videos),**tally}
 
 if __name__ == "__main__":
     # Standalone invocation needs its own bootstrap, same as Main.py's top.
@@ -184,4 +187,6 @@ if __name__ == "__main__":
     # false, e.g. graduated talents): their videos still need native captions, and their older
     # English tracks still need classifying. PROCESS_ALL = False limits it to CHANNEL_SELECTION.
     channel_names = list(CFG.CHANNEL_DIRECTORY) if CFG.PROCESS_ALL else [CFG.CHANNEL_SELECTION]
-    run(db,s3,yt,channel_names,force=True)
+    results = run(db,s3,yt,channel_names,force=True)
+    if results is not None:
+        ST.set_info(results=results) # read by monitoring; written to status_Subtitles.json on exit
