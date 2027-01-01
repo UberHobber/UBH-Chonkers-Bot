@@ -1004,22 +1004,23 @@ def cmd_review(args) -> None:
         # uses x share squared: a mis-hearing clusters on the talent whose name or terms it garbles,
         # while everyday words and interjections are spread across everyone.
         cand["score"] = cand["uses"] * cand["share"] ** 2 * (2 if cand["similarity"] >= REVIEW_NEAR else 1)
-    pool.sort(key=lambda c: -c["score"])
+    pool.sort(key=lambda c: (-c["score"],c["language"],c["word"]))
     candidates = pool[:args.max]
     if not candidates:
         print("Nothing to review.")
         return
 
     # Sample lines: the tracks that use each word most, top talent first, from S3 (current corrections applied).
+    # Ties go to the lowest track_id, so a re-run builds the same prompts and reuses the cached answers.
     con.execute("CREATE TEMP TABLE cand (idx INTEGER, language VARCHAR, term VARCHAR, channel_id VARCHAR)")
     con.executemany("INSERT INTO cand VALUES (?, ?, ?, ?)",[(i,c["language"],c["word"],c["channel_id"]) for i,c in enumerate(candidates)])
     hits = con.execute("""
         SELECT cand.idx, tt.track_id, m.channel_id = cand.channel_id AS top, tt.uses
         FROM cache.track_terms tt JOIN cand ON cand.term = tt.term JOIN meta m ON m.track_id = tt.track_id AND m.language = cand.language
-        QUALIFY row_number() OVER (PARTITION BY cand.idx ORDER BY top DESC, tt.uses DESC) <= ?""",[REVIEW_SAMPLES]).fetchall()
+        QUALIFY row_number() OVER (PARTITION BY cand.idx ORDER BY top DESC, tt.uses DESC, tt.track_id) <= ?""",[REVIEW_SAMPLES]).fetchall()
     con.close()
     sample_tracks:dict[int,list[int]] = defaultdict(list)
-    for idx,track_id,_,_ in sorted(hits,key=lambda h: (h[0],not h[2],-h[3])):
+    for idx,track_id,_,_ in sorted(hits,key=lambda h: (h[0],not h[2],-h[3],h[1])):
         sample_tracks[idx].append(track_id)
     needed = sorted({t for ids in sample_tracks.values() for t in ids})
     print(f"Fetching {len(needed):,} track(s) from S3 for sample lines...",flush=True)
